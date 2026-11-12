@@ -193,6 +193,11 @@ window.__ModuleLoader__.load({
       '.umem-meter{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary);}',
       '.umem-meterbar{width:110px;height:6px;border-radius:3px;background:var(--dsw-alias-border-l1);overflow:hidden;}',
       '.umem-meterfill{height:100%;background:var(--dsw-alias-state-success-primary);}',
+      // 注入预览：等宽、可滚动，只读，和记忆编辑区视觉上分开。
+      '.umem-previewwrap{border-top:1px solid var(--dsw-alias-border-l1);border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);padding:8px 14px;max-height:42%;overflow:auto;}',
+      '.umem-previewbar{font-size:11.5px;color:var(--dsw-alias-label-tertiary);margin:2px 0 6px;}',
+      '.umem-preview{margin:0 0 8px;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary);}',
+      '.umem-pin[data-on="1"]{color:var(--dsw-alias-state-success-primary);}',
       '.umem-settings{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:14px;max-width:680px;}',
       '.umem-stale{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:10px;max-width:860px;font-size:13px;line-height:1.6;}',
       '.umem-stale-title{font-weight:600;}',
@@ -473,6 +478,10 @@ window.__ModuleLoader__.load({
       const [staleHost, setStaleHost] = useState(false);
       // 上一次 render() 的结果：哪一条进了上下文、哪一条没进。失真度提示全靠它。
       const [report, setReport] = useState(null);
+      // 注入预览：`null` = 收着；打开时向宿主取一次「此刻真正在用」的文本，
+      // 不自己拼、不缓存，避免预览和真实注入各说各话。
+      const [preview, setPreview] = useState(null);
+      const [previewBusy, setPreviewBusy] = useState(false);
       const [ui, setUi] = useState(readUi);
       const [active, setActive] = useState(readActiveTab);
       const [message, setMessage] = useState(null);
@@ -710,6 +719,25 @@ window.__ModuleLoader__.load({
           setSaving(false);
         }
       }, [active, docs, staleHost]);
+
+      // 注入预览：不推导、不缓存，直接向宿主取一次它此刻正在用的文本。这是
+      // 「为什么模型没照做」唯一能被看见的答案。
+      const togglePreview = useCallback(async function () {
+        if (preview !== null) {
+          setPreview(null);
+          return;
+        }
+        setPreviewBusy(true);
+        try {
+          const data = await call('preview');
+          if (!data || data.ok !== true) throw new Error((data && data.error) || '读取预览失败');
+          setPreview(data);
+        } catch (error) {
+          setMessage({ kind: 'err', text: '预览失败：' + String(error && error.message ? error.message : error) });
+        } finally {
+          setPreviewBusy(false);
+        }
+      }, [preview]);
 
       // The one action the model can never take: deciding.
       const resolve = useCallback(
@@ -1602,8 +1630,24 @@ window.__ModuleLoader__.load({
             fit === 'dropped'
               ? h('span', { className: 'umem-chip', 'data-kind': 'warn' }, '这次没进上下文')
               : null,
+            entry.keep ? h('span', { className: 'umem-chip', 'data-kind': 'ok' }, '固定') : null,
             h('span', null, size + ' 字'),
             h('span', { style: { flex: 1 } }),
+            h(
+              'button',
+              {
+                className: 'umem-mini umem-pin',
+                'data-on': entry.keep ? '1' : '0',
+                title: '固定：预算不够时先保住这一条（写进文件是一个 <!-- keep --> 行）',
+                onClick: function () {
+                  editDoc(function (doc) {
+                    const hit = entryAt(doc, index);
+                    if (hit) hit.list[hit.at].keep = hit.list[hit.at].keep !== true;
+                  });
+                },
+              },
+              entry.keep ? '已固定' : '固定',
+            ),
             h(
               'button',
               {
@@ -1910,8 +1954,43 @@ window.__ModuleLoader__.load({
                 ? '当前状态来自插件配置（配置文件里写了 autoCapture），点一下就用面板的设置覆盖它。'
                 : '开启后，AI 会在对话里主动提议值得长期记住的偏好——提议只进「待确认」，用户点「采纳」才会写进记忆。',
             ),
+            h(
+              'button',
+              {
+                className: 'umem-btn',
+                disabled: previewBusy,
+                onClick: function () {
+                  void togglePreview();
+                },
+              },
+              previewBusy ? '读取中…' : preview ? '收起预览' : '预览注入',
+            ),
           ),
         ),
+        preview
+          ? h(
+              'div',
+              { className: 'umem-previewwrap' },
+              h(
+                'div',
+                { className: 'umem-previewbar' },
+                '下面就是模型此刻会读到的文本，原样显示；打开预览不写任何文件。',
+              ),
+              h('pre', { className: 'umem-preview' }, preview.text || '（空：没有可注入的记忆）'),
+              preview.temp
+                ? h(
+                    'div',
+                    null,
+                    h(
+                      'div',
+                      { className: 'umem-previewbar' },
+                      '临时记忆（单独一段、独立预算 ' + preview.tempBudget + ' 字）：',
+                    ),
+                    h('pre', { className: 'umem-preview' }, preview.temp),
+                  )
+                : null,
+            )
+          : null,
         h(
           'div',
           { className: 'umem-tabs' },
@@ -2041,7 +2120,7 @@ window.__ModuleLoader__.load({
                     ? '工作流有默认，短期目标没有：没选目标的会话不会带任何目标。改完不用重启；选过的会话下一步就用新正文。'
                     : isSettings
                       ? '这里的开关只改变面板，不改变注入；想让它真的不进上下文，得删改文件内容。'
-                      : '每条是一个条目：整条进上下文，或整条不进。保存后立即生效，无需重启。',
+                      : '每条是一个条目：整条进上下文，或整条不进。标了「固定」的条目在预算不够时优先保留；手改文件时在条目上一行写 <!-- keep --> 也一样。保存后立即生效，无需重启。',
           ),
         ),
       );

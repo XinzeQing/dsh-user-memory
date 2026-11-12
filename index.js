@@ -256,6 +256,13 @@ const BLANK_LINE = /^\s*$/
 const H1_LINE = /^#\s+/
 const H2_LINE = /^##\s+/
 const BULLET_LINE = /^[-*]\s+/
+/**
+ * `<!-- keep -->` on its own line pins the entry below it. It is the one piece
+ * of per-entry metadata this file format allows without lying: invisible in the
+ * prompt, editable by hand, and byte-exact on the round trip (the blank run
+ * before the comment is stored as the entry's separator).
+ */
+const KEEP_LINE = /^\s*<!--\s*keep\s*-->\s*$/i
 
 function parseDoc(text) {
   const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n')
@@ -271,6 +278,10 @@ function parseDoc(text) {
   const ensure = () => {
     if (group === null) doc.groups.push((group = { title: '', entries: [], sep: '\n\n' }))
   }
+  // Set by a `<!-- keep -->` line, consumed by the very next entry. The blank
+  // run BEFORE the comment belongs to that entry's separator, so compose can put
+  // the comment back in exactly the same place.
+  let keepSep = null
   while (i < lines.length) {
     let blanks = 0
     while (i < lines.length && BLANK_LINE.test(lines[i])) {
@@ -280,7 +291,19 @@ function parseDoc(text) {
     if (i >= lines.length) break
     const sep = '\n'.repeat(blanks + 1)
     const line = lines[i]
+    if (
+      KEEP_LINE.test(line) &&
+      i + 1 < lines.length &&
+      !BLANK_LINE.test(lines[i + 1]) &&
+      !H2_LINE.test(lines[i + 1]) &&
+      !lines[i + 1].startsWith('<!--')
+    ) {
+      keepSep = sep
+      i += 1
+      continue
+    }
     if (line.startsWith('<!--')) {
+      keepSep = null
       const block = [line]
       i += 1
       while (i < lines.length && !block[block.length - 1].includes('-->')) block.push(lines[i++])
@@ -290,6 +313,7 @@ function parseDoc(text) {
     if (H2_LINE.test(line)) {
       group = { title: line.replace(H2_LINE, '').trim(), entries: [], sep }
       doc.groups.push(group)
+      keepSep = null
       i += 1
       continue
     }
@@ -318,7 +342,10 @@ function parseDoc(text) {
         }
         break
       }
-      push({ kind: 'bullet', text: block.join('\n'), sep })
+      const entry = { kind: 'bullet', text: block.join('\n'), sep: keepSep === null ? sep : keepSep }
+      if (keepSep !== null) entry.keep = true
+      keepSep = null
+      push(entry)
       continue
     }
     ensure()
@@ -330,16 +357,20 @@ function parseDoc(text) {
       block.push(next)
       i += 1
     }
-    push({ kind: 'block', text: block.join('\n'), sep })
+    const entry = { kind: 'block', text: block.join('\n'), sep: keepSep === null ? sep : keepSep }
+    if (keepSep !== null) entry.keep = true
+    keepSep = null
+    push(entry)
   }
   return doc
 }
 
 function composeDoc(doc) {
   const parts = []
-  const add = (block, sep) => {
+  const add = (block, sep, keep) => {
     if (block === '') return
     if (parts.length > 0) parts.push(sep)
+    if (keep === true) parts.push('<!-- keep -->\n')
     parts.push(block)
   }
   if (doc.title) add(`# ${doc.title}`, '\n\n')
@@ -348,7 +379,7 @@ function composeDoc(doc) {
     for (const entry of entries) {
       const fallback =
         entry.kind === 'bullet' && parts.length > 0 && parts[parts.length - 1].startsWith('- ') ? '\n' : '\n\n'
-      add(entry.text, entry.sep || fallback)
+      add(entry.text, entry.sep || fallback, entry.keep === true)
     }
   }
   emit(doc.preamble)
@@ -374,12 +405,26 @@ function docBlocks(doc) {
   const blocks = []
   let index = 0
   for (const entry of doc.preamble) {
-    blocks.push({ kind: 'entry', text: entry.text, sep: entry.sep, entryIndex: index++, group: '' })
+    blocks.push({
+      kind: 'entry',
+      text: entry.text,
+      sep: entry.sep,
+      entryIndex: index++,
+      group: '',
+      keep: entry.keep === true,
+    })
   }
   for (const group of doc.groups) {
     if (group.title !== '') blocks.push({ kind: 'heading', text: `## ${group.title}`, sep: group.sep })
     for (const entry of group.entries) {
-      blocks.push({ kind: 'entry', text: entry.text, sep: entry.sep, entryIndex: index++, group: group.title })
+      blocks.push({
+        kind: 'entry',
+        text: entry.text,
+        sep: entry.sep,
+        entryIndex: index++,
+        group: group.title,
+        keep: entry.keep === true,
+      })
     }
   }
   return blocks
@@ -414,12 +459,17 @@ function describeInjection(file, content, report) {
     `保留 ${share}%；预算 ${report.budget} 字。`
   const section = report.sections.find((item) => item.file === file)
   if (section === undefined) return `已保存，但预算在前面几节就用完了，这一节这次没有被注入。${total}`
+  // A pinned entry that still got cut means the budget cannot even honour the
+  // reservation — say so instead of reporting it as an ordinary overflow.
+  const pinnedCut = section.entries.filter((entry) => entry.pinned === true && entry.fitted !== 'full').length
+  const pinnedNote =
+    pinnedCut === 0 ? '' : ` 其中有 ${pinnedCut} 条是你固定过的：预算连固定名额都不够，请删掉别的内容或调大 maxChars。`
   if (section.fitted === 'dropped') {
-    return `已保存，但预算已满，这一节 ${count} 条这次全部没有注入（内容仍然保存在文件里）。${total}`
+    return `已保存，但预算已满，这一节 ${count} 条这次全部没有注入（内容仍然保存在文件里）。${total}${pinnedNote}`
   }
   if (section.fitted === 'partial') {
     const missing = section.entries.filter((entry) => entry.fitted !== 'full').length
-    return `已保存，但超出预算：这一节 ${count} 条里有 ${missing} 条这次没有注入（内容仍然保存在文件里）。${total}`
+    return `已保存，但超出预算：这一节 ${count} 条里有 ${missing} 条这次没有注入（内容仍然保存在文件里）。${total}${pinnedNote}`
   }
   return `已生效：这一节 ${count} 条会整节注入（约 ${size} 字）。${total}`
 }
@@ -457,6 +507,8 @@ function normalizeDoc(input) {
     kind: value?.kind === 'bullet' ? 'bullet' : 'block',
     text: text(value?.text, MAX_CONTENT_BYTES),
     sep: /^\n+$/.test(text(value?.sep, 8)) ? value.sep : undefined,
+    // Pinned entries survive a tight budget; anything else is the panel's business.
+    keep: value?.keep === true,
   })
   if (input === null || typeof input !== 'object') return undefined
   return {
@@ -490,6 +542,21 @@ function render(parts, maxChars, dir) {
   const atoms = []
   let used = 0
   const budget = maxChars - PREAMBLE.length - 2
+  // Pinned entries are a promise, not a hint: their space is reserved up front,
+  // so a long section cannot starve a pinned memory that comes after it.
+  const pinReserve = parts.map((part) => {
+    let left = 0
+    let pinned = 0
+    for (const block of part.blocks) {
+      if (block.kind === 'entry' && block.keep === true) {
+        pinned += 1
+        left += [...block.text].length
+      }
+    }
+    const header = pinned > 0 ? `\n\n### ${part.title}\n\n`.length : 0
+    return { header, left: left + header }
+  })
+  let pinnedLeft = pinReserve.reduce((sum, item) => sum + item.left, 0)
   const push = (atom) => {
     atoms.push(atom)
     used += atom.text.length + atom.sep.length
@@ -506,20 +573,30 @@ function render(parts, maxChars, dir) {
       const sep = started ? block.sep || '\n\n' : ''
       const size = block.kind === 'entry' ? [...block.text].length : 0
       const header = started ? 0 : headerCost
-      if (budget > 0 && used + header + sep.length + size <= budget) {
+      const pinned = block.kind === 'entry' && block.keep === true
+      const cap = pinned ? budget : budget - Math.max(0, pinnedLeft)
+      if (budget > 0 && used + header + sep.length + size <= cap) {
         if (!started) {
           started = true
+          if (pinReserve[index].header > 0) {
+            pinnedLeft -= pinReserve[index].header
+            pinReserve[index].header = 0
+          }
           push({ kind: 'section', section: index, text: `\n\n### ${part.title}\n\n`, sep: '' })
         }
         if (block.kind === 'entry') {
-          push({ kind: 'entry', section: index, text: block.text, sep, entryIndex: block.entryIndex, size })
-          section.entries.push({ entryIndex: block.entryIndex, chars: size, fitted: 'full' })
+          push({ kind: 'entry', section: index, text: block.text, sep, entryIndex: block.entryIndex, size, pinned })
+          section.entries.push({ entryIndex: block.entryIndex, chars: size, fitted: 'full', pinned })
         } else {
           push({ kind: 'heading', section: index, text: block.text, sep })
         }
+        if (pinned) pinnedLeft -= size
         continue
       }
-      if (block.kind === 'entry') section.entries.push({ entryIndex: block.entryIndex, chars: size, fitted: 'dropped' })
+      if (block.kind === 'entry') {
+        section.entries.push({ entryIndex: block.entryIndex, chars: size, fitted: 'dropped', pinned })
+        if (pinned) pinnedLeft -= size
+      }
     }
   })
   const recount = () => {
@@ -570,8 +647,10 @@ function joinAtoms(atoms) {
 /** Drop the last included entry; returns false when nothing is left to drop. */
 function evictLastEntry(atoms, sections) {
   let index = -1
+  // Never evict a pinned entry: the notice is allowed to be shorter, the promise
+  // is not allowed to be broken silently.
   for (let i = atoms.length - 1; i >= 0; i -= 1) {
-    if (atoms[i].kind === 'entry') {
+    if (atoms[i].kind === 'entry' && atoms[i].pinned !== true) {
       index = i
       break
     }
@@ -1601,6 +1680,23 @@ export async function apply(ctx, config = {}) {
         // The working set rides along in the same round trip so the panel can
         // show its own tab (path, budget state, how many are still open).
         temp: { enabled: tempEnabled, path: tempPath, open: openTempCount() },
+      })
+    }
+
+    // The exact text the model will read, byte for byte: this returns the same
+    // string the system prompt is serving right now, not a reconstruction of it.
+    // The panel shows it verbatim, so "why didn't it follow the rule" has a
+    // visible answer instead of a guess.
+    if (action === 'preview') {
+      return Response.json({
+        ok: true,
+        text,
+        temp: tempEnabled ? tempText : '',
+        budget: maxChars,
+        tempBudget: tempMaxChars,
+        autoCapture,
+        dropped: lastReport === undefined ? 0 : lastReport.dropped,
+        at: Date.now(),
       })
     }
 

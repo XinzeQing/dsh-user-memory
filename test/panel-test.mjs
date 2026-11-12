@@ -181,6 +181,17 @@ function route(payload) {
       autoCapture: capture,
     }
   }
+  if (payload.action === 'preview') {
+    return {
+      ok: true,
+      text: '## 用户长期记忆\n\n### 必须遵守（硬性要求）\n\n- 回答短一点。',
+      temp: '',
+      budget: 6000,
+      tempBudget: 1200,
+      autoCapture: false,
+      dropped: 0,
+    }
+  }
   if (payload.action === 'saveDoc') {
     docs[payload.file] = payload.doc
     return {
@@ -724,6 +735,42 @@ check(
   'panel: after saving, the stale "did not fit" badge is gone',
   container.querySelectorAll('.umem-entry')[1].getAttribute('data-fit') === 'full',
 )
+
+// ---------- 10.55 固定条目 + 注入预览（本地未发布） ----------
+// 「固定」是预算下的承诺：被固定的一条，装填时先给它留位子。
+const pinButtons = () => [...container.querySelectorAll('.umem-pin')]
+check(
+  'panel: every entry card offers 固定',
+  pinButtons().length === 2 && pinButtons()[0].textContent.includes('固定'),
+  String(pinButtons().length),
+)
+await click(pinButtons()[1])
+check(
+  'panel: clicking 固定 marks the card',
+  pinButtons()[1].textContent.includes('已固定') && text().includes('固定'),
+  pinButtons()[1].textContent,
+)
+check('panel: 固定 alone writes nothing', sent.filter((p) => p.action === 'saveDoc').length === 1)
+await click(buttonByText('保存这一节'))
+const pinSave = sent.filter((p) => p.action === 'saveDoc').slice(-1)[0]
+check(
+  'panel: 保存 carries the pin into the doc',
+  Boolean(pinSave) && pinSave.doc.groups[0].entries[1].keep === true,
+  JSON.stringify(pinSave && pinSave.doc),
+)
+
+// 预览不是重新拼一遍：它把宿主此刻正在用的那段文本原样拿来。
+await click(buttonByText('预览注入'))
+await flush()
+check(
+  'panel: 预览 shows the host text verbatim',
+  container.querySelector('.umem-preview') !== null && text().includes('回答短一点。'),
+  (container.querySelector('.umem-preview') || {}).textContent,
+)
+check('panel: 预览 asked the host instead of rebuilding it', sent.some((p) => p.action === 'preview'))
+check('panel: the button turns into 收起预览', buttonByText('收起预览') !== undefined)
+await click(buttonByText('收起预览'))
+check('panel: 收起预览 removes the block', container.querySelector('.umem-preview') === null)
 
 // ---------- 10.6 设置：隐藏只影响面板，不影响注入 ----------
 await click(buttonByText('设置'))

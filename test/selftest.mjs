@@ -325,6 +325,72 @@ check(
 )
 check('route load: carries the injection report', loadedDoc.injection !== undefined && typeof loadedDoc.injection.budget === 'number')
 
+// ---------- 8. pinned entries + the injection preview (unreleased local work) ----------
+// `<!-- keep -->` buys an entry a reserved seat under the budget. The A/B pair
+// below is the whole point: same bytes, one comment line apart, opposite outcome.
+const dir10 = await mkdtemp(join(tmpdir(), 'um-'))
+const long = '- ' + '规'.repeat(78)
+const pinnedBody = '# 行为设定\n\n' + long + '\n' + long + '\n\n<!-- keep -->\n- 固定条目必须在\n'
+const plainBody = '# 行为设定\n\n' + long + '\n' + long + '\n\n- 固定条目必须在\n'
+const fillOthers = async (target) => {
+  await writeFile(join(target, 'rules-must.md'), '# 必须遵守\n\n- 甲。\n', 'utf8')
+  await writeFile(join(target, 'profile.md'), '# 用户画像\n\n- 丙。\n', 'utf8')
+  await writeFile(join(target, 'rules-should.md'), '# 可选遵守\n\n- 丁。\n', 'utf8')
+}
+const n = makeCtx()
+await apply(n.ctx, { dir: dir10, maxChars: 320 })
+await fillOthers(dir10)
+await writeFile(join(dir10, 'agent.md'), pinnedBody, 'utf8')
+await settle()
+const pinnedText = n.box.captured.text()
+check('pin: the marked entry survives a budget that would have cut it', pinnedText.includes('固定条目必须在'), pinnedText.slice(0, 80))
+check('pin: the block still respects the budget', pinnedText.length <= 320, `len=${pinnedText.length}`)
+check('pin: something else gives way instead', pinnedText.includes('没有进上下文'))
+
+const dir11 = await mkdtemp(join(tmpdir(), 'um-'))
+const o = makeCtx()
+await apply(o.ctx, { dir: dir11, maxChars: 320 })
+await fillOthers(dir11)
+await writeFile(join(dir11, 'agent.md'), plainBody, 'utf8')
+await settle()
+check('pin: without the marker the same entry is dropped', !o.box.captured.text().includes('固定条目必须在'))
+
+const keepDoc = {
+  title: '行为设定',
+  comments: [],
+  preamble: [],
+  groups: [
+    {
+      title: '',
+      entries: [
+        { kind: 'bullet', text: '- 甲', sep: '\n\n' },
+        { kind: 'bullet', text: '- 乙', sep: '\n', keep: true },
+      ],
+    },
+  ],
+}
+const keepSaved = await (await n.box.route.fetch(request({ action: 'saveDoc', file: 'profile.md', doc: keepDoc }))).json()
+check(
+  'pin: composing puts the marker back on its own line',
+  keepSaved.content === '# 行为设定\n\n- 甲\n<!-- keep -->\n- 乙\n',
+  JSON.stringify(keepSaved.content),
+)
+check(
+  'pin: the parsed doc reports it as pinned',
+  keepSaved.doc?.groups?.[0]?.entries?.[1]?.keep === true,
+  JSON.stringify(keepSaved.doc?.groups?.[0]?.entries),
+)
+const keepReloaded = await (await n.box.route.fetch(request({ action: 'load' }))).json()
+const profileFile = keepReloaded.files.find((file) => file.file === 'profile.md')
+check(
+  'pin: load keeps the flag too',
+  profileFile?.doc?.groups?.[0]?.entries?.[1]?.keep === true,
+  JSON.stringify(profileFile?.doc?.groups?.[0]?.entries),
+)
+const preview = await (await n.box.route.fetch(request({ action: 'preview' }))).json()
+check('preview: returns the text the model reads', preview.ok === true && preview.text.includes('### 行为设定') && preview.text.includes('固定条目必须在'), (preview.text || '').slice(0, 60))
+check('preview: reports the budget it was built with', preview.budget === 320 && preview.temp === '')
+check('preview: names the entries that did not fit', typeof preview.dropped === 'number' && preview.dropped > 0, String(preview.dropped))
 
 if (realHome !== undefined) process.env.DSH_HOME = realHome
 
