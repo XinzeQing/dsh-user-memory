@@ -20,11 +20,20 @@ function check(label, ok, extra = '') {
 }
 
 function makeCtx() {
-  const box = { captured: null, disposers: [], route: null, tools: [], preStep: null }
+  // `captured` is the FIRST section the plugin registers (the long-term memory
+  // block); every other section lands in `sections` so a test can pick one by
+  // name. Keeping `captured` as "the memory block" is what the older checks read.
+  const box = { captured: null, sections: [], disposers: [], route: null, tools: [], preStep: null }
   const ctx = {
     logger: { info: () => {}, warn: (m) => console.log('[warn]', m) },
     effect(fn) { box.disposers.push(fn()) },
-    systemPrompt: { section(s) { box.captured = s; return () => {} } },
+    systemPrompt: {
+      section(s) {
+        box.sections.push(s)
+        if (box.captured === null) box.captured = s
+        return () => {}
+      },
+    },
     // Declared hard dependency of the plugin: its two tools live here.
     tools: { register(definition) { box.tools.push(definition); return () => {} } },
     on(event, handler) {
@@ -391,6 +400,49 @@ const preview = await (await n.box.route.fetch(request({ action: 'preview' }))).
 check('preview: returns the text the model reads', preview.ok === true && preview.text.includes('### 行为设定') && preview.text.includes('固定条目必须在'), (preview.text || '').slice(0, 60))
 check('preview: reports the budget it was built with', preview.budget === 320 && preview.temp === '')
 check('preview: names the entries that did not fit', typeof preview.dropped === 'number' && preview.dropped > 0, String(preview.dropped))
+
+// ---------- 9. tiers: index / manual, and memory_read -----------------------
+const dir12 = await mkdtemp(join(tmpdir(), 'um-'))
+const p = makeCtx()
+await apply(p.ctx, { dir: dir12 })
+await writeFile(join(dir12, 'agent.md'), '# 行为设定\n\n## 沟通\n\n- 用中文。\n\n## 风格\n\n- 短句。\n', 'utf8')
+await settle()
+const indexSectionOf = (box) => {
+  const hit = box.sections.find((section) => section.name === 'user-memory-index')
+  return hit === undefined ? '' : hit.text()
+}
+check('tier: every file is resident by default', p.box.captured.text().includes('用中文') && indexSectionOf(p.box) === '')
+
+const toIndex = await (await p.box.route.fetch(request({ action: 'setTier', file: 'agent.md', tier: 'index' }))).json()
+check('tier: setTier answers with the new map', toIndex.ok === true && toIndex.tiers?.['agent.md'] === 'index', JSON.stringify(toIndex.tiers))
+const indexText = indexSectionOf(p.box)
+check('tier: index mode takes the body out of the prompt', !p.box.captured.text().includes('用中文'))
+check('tier: index mode leaves one line in its own section', indexText.includes('记忆索引') && indexText.includes('agent.md') && indexText.includes('用中文'), indexText)
+check('tier: the choice is stored in memory-tiers.json', (await readdir(dir12)).includes('memory-tiers.json'))
+
+const readTool = p.box.tools.find((tool) => tool.name === 'memory_read')
+const fullRead = await readTool.execute({ file: 'agent.md' })
+check('read: memory_read returns the whole file', fullRead.text.includes('## 风格') && fullRead.text.includes('短句'), JSON.stringify(fullRead).slice(0, 60))
+const oneSection = await readTool.execute({ file: 'agent.md', section: '沟通' })
+check('read: memory_read can slice one section', oneSection.text.includes('用中文') && !oneSection.text.includes('短句'))
+let badRead = null
+try {
+  await readTool.execute({ file: 'nope.md' })
+} catch (error) {
+  badRead = error
+}
+check('read: memory_read refuses an unknown file', badRead !== null)
+
+const toManual = await (await p.box.route.fetch(request({ action: 'setTier', file: 'agent.md', tier: 'manual' }))).json()
+const manualText = indexSectionOf(p.box)
+check('tier: manual mode says 按需读取 instead of a first line', toManual.ok === true && manualText.includes('按需读取') && !manualText.includes('用中文'), manualText)
+
+const q = makeCtx()
+await apply(q.ctx, { dir: dir12 })
+await settle()
+const reloadedLoad = await (await q.box.route.fetch(request({ action: 'load' }))).json()
+const agentFile = reloadedLoad.files.find((file) => file.file === 'agent.md')
+check('tier: the choice survives a restart', agentFile?.tier === 'manual' && reloadedLoad.tiers?.['agent.md'] === 'manual', JSON.stringify(reloadedLoad.tiers))
 
 if (realHome !== undefined) process.env.DSH_HOME = realHome
 

@@ -111,6 +111,9 @@ window.__ModuleLoader__.load({
     // The server's sentinel for "deliberately no workflow", as opposed to "" =
     // follow the deployment default. A goal uses "" and this value alike: no goal.
     const NONE_PICK = '__none__';
+    // "Let the model pick": the server injects a menu of names + first lines, and
+    // the model reads one with `workflow_read` only when the task really matches.
+    const AUTO_PICK = '__auto__';
 
     // Chinese-first labels: the user should never have to read a filename.
     const FILES = [
@@ -398,14 +401,16 @@ window.__ModuleLoader__.load({
 
       const selected = data?.selected ?? {};
       const currentName = kind === 'goal' ? selected.goalName ?? '' : selected.workflowName ?? '';
+      const autoPick = kind === 'workflow' && data?.autoWorkflow === true;
       // "跟随默认" is shown as the default's own name, because that is what the
       // model will actually receive; an explicit none reads as "不用".
-      const shown = currentName !== '' ? currentName : kind === 'workflow' ? '不用' : '不选';
+      const shown = autoPick ? '自动' : currentName !== '' ? currentName : kind === 'workflow' ? '不用' : '不选';
 
       const items = [];
       if (kind === 'workflow') {
         items.push({ id: '', label: data?.defaultWorkflow ? '跟随默认' : '不用（没有默认）' });
         items.push({ id: NONE_PICK, label: '不用（本次显式关闭）' });
+        items.push({ id: AUTO_PICK, label: '自动（只看得到菜单，需要时我自己读）' });
       } else {
         items.push({ id: NONE_PICK, label: '不选（不加目标）' });
       }
@@ -483,6 +488,9 @@ window.__ModuleLoader__.load({
       const [preview, setPreview] = useState(null);
       const [previewBusy, setPreviewBusy] = useState(false);
       const [ui, setUi] = useState(readUi);
+      // Per-file injection tier, served by the host (source of truth: memory-tiers.json).
+      // '' = still loading; the selects stay disabled until the real values arrive.
+      const [tiers, setTiers] = useState({});
       const [active, setActive] = useState(readActiveTab);
       const [message, setMessage] = useState(null);
       const [saving, setSaving] = useState(false);
@@ -549,6 +557,7 @@ window.__ModuleLoader__.load({
           setRaws(rawMap);
           setStaleHost(stale);
           setReport(data.injection || null);
+          setTiers(data.tiers && typeof data.tiers === 'object' ? data.tiers : {});
           setDir(data.dir || '');
           setCapture(
             data.autoCapture && typeof data.autoCapture.on === 'boolean'
@@ -719,6 +728,32 @@ window.__ModuleLoader__.load({
           setSaving(false);
         }
       }, [active, docs, staleHost]);
+
+      // 注入层级：常驻 / 索引 / 手动。改的是「进不进上下文」，所以每次改完
+      // 都用宿主回来的 report 刷新页头数字——面板不自己推算预算。
+      const setTier = useCallback(async function (file, tier) {
+        try {
+          const data = await call('setTier', { file: file, tier: tier });
+          if (!data || data.ok !== true) throw new Error((data && data.error) || '保存失败');
+          setTiers(data.tiers && typeof data.tiers === 'object' ? data.tiers : {});
+          if (data.injection) setReport(data.injection);
+          setPreview(null);
+          setMessage({
+            kind: 'ok',
+            text:
+              tier === 'always'
+                ? `「${file}」改回常驻：整段会进上下文。`
+                : tier === 'index'
+                  ? `「${file}」改为索引：上下文里只留标题与首句，AI 需要时用 memory_read 取全文。`
+                  : `「${file}」改为手动：完全不进上下文，只在索引里点名。`,
+          });
+        } catch (error) {
+          setMessage({
+            kind: 'err',
+            text: '层级保存失败：' + String(error && error.message ? error.message : error),
+          });
+        }
+      }, []);
 
       // 注入预览：不推导、不缓存，直接向宿主取一次它此刻正在用的文本。这是
       // 「为什么模型没照做」唯一能被看见的答案。
@@ -1873,6 +1908,35 @@ window.__ModuleLoader__.load({
             { className: 'umem-msg' },
             '预设只是把下面的勾选一次填好；勾完还可以单独改，改过就记为「自定义」。',
           ),
+          h('div', { className: 'umem-sectitle' }, '注入层级'),
+          h(
+            'div',
+            { className: 'umem-msg' },
+            '常驻＝整段进上下文（默认）；索引＝只出现一行「标题 + 首句 + 文件名」，AI 需要时用 memory_read 取全文；手动＝完全不进上下文，只在索引里点名。索引与手动都不占 6000 字的预算。',
+          ),
+          FILES.map(function (entry) {
+            const value = tiers[entry.file] || 'always';
+            return h(
+              'label',
+              { key: 'tier-' + entry.file, className: 'umem-label' },
+              entry.title,
+              h(
+                'select',
+                {
+                  className: 'umem-chip-select',
+                  value: value,
+                  disabled: status !== 'ready',
+                  onChange: function (event) {
+                    void setTier(entry.file, event.target.value);
+                  },
+                },
+                h('option', { value: 'always' }, '常驻'),
+                h('option', { value: 'index' }, '索引'),
+                h('option', { value: 'manual' }, '手动'),
+              ),
+              h('span', { className: 'umem-sub' }, entry.file),
+            );
+          }),
           h('div', { className: 'umem-sectitle' }, '标签页'),
           TABS.map(function (entry) {
             const locked = entry.file === SETTINGS_KEY;
@@ -1899,7 +1963,7 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'umem-msg' },
-            '隐藏只影响面板看不看得到，不影响注入：藏起来的记忆照样每轮都会进上下文。要让它真的不注入，只能改文件内容。',
+            '隐藏只影响面板看不看得到，不影响注入：藏起来的记忆照样每轮都会进上下文。要让它真的不整段注入，用上面「注入层级」把它改成索引或手动。',
           ),
 
           h(
@@ -1977,6 +2041,14 @@ window.__ModuleLoader__.load({
                 '下面就是模型此刻会读到的文本，原样显示；打开预览不写任何文件。',
               ),
               h('pre', { className: 'umem-preview' }, preview.text || '（空：没有可注入的记忆）'),
+              preview.index
+                ? h(
+                    'div',
+                    null,
+                    h('div', { className: 'umem-previewbar' }, '记忆索引（另一段，独立预算 900 字；不占上面的 6000）：'),
+                    h('pre', { className: 'umem-preview' }, preview.index),
+                  )
+                : null,
               preview.temp
                 ? h(
                     'div',

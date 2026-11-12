@@ -109,7 +109,11 @@ const done = first.box.tools.find((t) => t.name === 'memory_suggest_done')
 // ---------- 1. the tools exist and are shaped like tools ----------
 check(
   'tools: both registered',
-  first.box.tools.length === 2 && suggest !== undefined && done !== undefined,
+  first.box.tools.length === 4 &&
+    suggest !== undefined &&
+    done !== undefined &&
+    first.box.tools.some((t) => t.name === 'memory_read') &&
+    first.box.tools.some((t) => t.name === 'workflow_read'),
   first.box.tools.map((t) => t.name).join(','),
 )
 check(

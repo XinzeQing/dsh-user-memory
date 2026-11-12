@@ -157,6 +157,16 @@ const WORKFLOW_SECTION_ORDER = -485
 const GOAL_SECTION_ORDER = -480
 /** A pick that deliberately selects nothing, as opposed to "follow the default". */
 const NONE_PICK = '__none__'
+/** "Let the model pick": nothing is injected, only an index of names and first lines. */
+const AUTO_PICK = '__auto__'
+/** How each memory file is injected: always (whole entries), index (listed), manual (read on demand). */
+const TIER_FILE = 'memory-tiers.json'
+const TIERS = ['always', 'index', 'manual']
+const INDEX_SECTION_NAME = 'user-memory-index'
+/** Between the long-term block (-500) and the temp set (-490). */
+const INDEX_SECTION_ORDER = -495
+const MAX_INDEX_CHARS = 900
+const MAX_READ_CHARS = 12000
 const MAX_MODE_NAME = 40
 const MAX_MODE_BODY = 12000
 const MAX_MODES_PER_KIND = 60
@@ -676,6 +686,41 @@ function evictLastEntry(atoms, sections) {
   return true
 }
 
+// ---- 注入层级：只进索引的文件 ------------------------------------------------
+
+/**
+ * The menu for files that are not resident. Deliberately dumb: a title, how
+ * many entries, and either the first line (`index`) or a plain「按需读取」
+ * (`manual`). No dynamic content — no timestamps, no read flags — because this
+ * lives in the cached prefix and any churn there costs a full cache miss.
+ */
+function indexSection(items) {
+  if (items.length === 0) return ''
+  const lines = items.map((item) =>
+    item.tier === 'index'
+      ? `- ${item.spec.title}（${item.spec.file}，${item.count} 条）：${firstLineOf(item.sample)}`
+      : `- ${item.spec.title}（${item.spec.file}，${item.count} 条）：按需读取`,
+  )
+  let body = [
+    '## 记忆索引（未常驻）',
+    '',
+    '下面这些记忆这次没有整段注入。任务确实用得上时，先调 `memory_read(file)` 取全文再照它做；用不上就别读，也不要凭标题猜内容。',
+    '',
+    ...lines,
+  ].join('\n')
+  if (body.length > MAX_INDEX_CHARS) body = `${body.slice(0, MAX_INDEX_CHARS)}\n…（索引过长已截断）`
+  return body
+}
+
+/** First non-heading line, shortened: the one-line summary used by menus. */
+function firstLineOf(body) {
+  const line = String(body || '')
+    .split(/\r?\n/)
+    .map((item) => item.replace(/^#{1,6}\s+/, '').replace(/^[-*]\s+/, '').trim())
+    .find((item) => item !== '')
+  return line === undefined ? '' : [...line].slice(0, 60).join('')
+}
+
 // ---- 临时记忆：注入时怎么渲染 -------------------------------------------------
 
 /** The block header. Constant text: it must never depend on the entries. */
@@ -1106,7 +1151,7 @@ export async function apply(ctx, config = {}) {
         const entry = {}
         if (typeof pick.workflow === 'string') {
           const id = pick.workflow
-          if (id === NONE_PICK || next.workflows.some((item) => item.id === id)) entry.workflow = id
+          if (id === NONE_PICK || id === AUTO_PICK || next.workflows.some((item) => item.id === id)) entry.workflow = id
         }
         if (typeof pick.goal === 'string') {
           const id = pick.goal
@@ -1153,7 +1198,57 @@ export async function apply(ctx, config = {}) {
 
   const renderMode = (label, item) => (item === null ? '' : `## ${label}：${item.name}\n\n${item.body}`)
 
+  // Auto mode injects a MENU instead of a workflow. The menu must stay stable
+  // and small: it is part of the cached prefix, and it must never look like a
+  // instruction to use something — the model still decides, then reads.
+  const autoWorkflowText = (sessionId) => {
+    if (sessionPick(sessionId).workflow !== AUTO_PICK) return ''
+    if (modes.workflows.length === 0) return '## 工作流：自动选择\n\n还没有定义任何工作流，这次就不用了。'
+    const lines = modes.workflows.map(
+      (item) => `- ${item.name}（约 ${[...item.body].length} 字）：${firstLineOf(item.body)}`,
+    )
+    return [
+      '## 工作流：自动选择',
+      '',
+      '这次没有预设工作流。下面这些只在任务明显属于其中一条时才用：先调 `workflow_read(name)` 读全文，再照它做；都不合适就别读，直接干活，也不要为了「用上工作流」硬套。',
+      '',
+      ...lines,
+    ].join('\n')
+  }
+
   await loadModes()
+
+  // ---- 注入层级：每个记忆文件可以常驻、只进索引、或完全不注入 --------------------
+  //
+  // The budget problem is not "which file", it is "everything is always on".
+  // A tier per file lets a process document (a release checklist, a long log)
+  // stop paying rent in every prompt while still being reachable: `index` shows
+  // a title and first line, `manual` lists the path only, and `memory_read`
+  // fetches the rest when the task actually calls for it.
+  const tiersPath = join(dir, TIER_FILE)
+  let tiers = {}
+
+  const tierOf = (file) => (TIERS.includes(tiers[file]) ? tiers[file] : 'always')
+
+  const loadTiers = async () => {
+    try {
+      const raw = JSON.parse(await readFile(tiersPath, 'utf8'))
+      if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [file, tier] of Object.entries(raw)) {
+          if (EDITABLE_FILES.includes(file) && TIERS.includes(tier)) tiers[file] = tier
+        }
+      }
+    } catch {
+      // No file yet: every section stays resident, exactly as before.
+    }
+  }
+
+  const saveTiers = async () => {
+    await mkdir(dir, { recursive: true })
+    await writeFile(tiersPath, JSON.stringify(tiers, null, 2), 'utf8')
+  }
+
+  await loadTiers()
 
   /** One shape for every mode response, so the panel and the composer chip read the same fields. */
   const modesPayload = (sessionId) => {
@@ -1167,6 +1262,9 @@ export async function apply(ctx, config = {}) {
       goals: modes.goals,
       defaultWorkflow: modes.defaultWorkflow,
       sessionId,
+      // `auto` is not a missing pick: the section switches to a menu, and the
+      // model reads one workflow only when the task actually matches it.
+      autoWorkflow: pick.workflow === AUTO_PICK,
       session: {
         workflow: typeof pick.workflow === 'string' ? pick.workflow : '',
         goal: typeof pick.goal === 'string' ? pick.goal : '',
@@ -1437,6 +1535,80 @@ export async function apply(ctx, config = {}) {
     },
   }
 
+  const readTool = {
+    name: 'memory_read',
+    description:
+      '读取一个记忆文件的全文，或只读其中一节。当注入里只有「记忆索引」（标题 + 首句 + 路径）而没有正文时，用它取回真正要照做的内容；' +
+      '已经常驻在上下文里的文件不必再读。section 传那一节的标题（`## 用户画像` 这类，前导 # 可省）。',
+    parameters: toolSchema({
+      file: { type: 'string', required: true, description: '记忆文件名，例如 agent.md。' },
+      section: { type: 'string', description: '只读这一节：该节标题，例如「用户画像」或「## 用户画像」。' },
+    }),
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { file: { type: 'string' }, text: { type: 'string' }, truncated: { type: 'boolean' } },
+        required: ['file', 'text'],
+      },
+      render: (args, value) => [{ type: 'text', text: value.text }],
+    },
+    execute: async (args) => {
+      const file = typeof args?.file === 'string' ? args.file : ''
+      if (!EDITABLE_FILES.includes(file)) throw new Error(`不允许的记忆文件：${file || '(空)'}`)
+      const raw = await readFile(join(dir, file), 'utf8').catch(() => '')
+      if (raw === '') return { file, text: `（${file} 现在不存在或为空）`, truncated: false }
+      let body = raw
+      const wanted = typeof args?.section === 'string' ? args.section.replace(/^#{1,6}\s*/, '').trim() : ''
+      if (wanted !== '') {
+        // Slice one heading (## / ###) out of the file: "read the section" is the
+        // common case, and paying for the whole file to answer it is waste.
+        const lines = raw.split(/\r?\n/)
+        const start = lines.findIndex((line) => /^#{2,3}\s+/.test(line) && line.replace(/^#{2,3}\s+/, '').includes(wanted))
+        if (start < 0) throw new Error(`${file} 里没有标题包含「${wanted}」的一节`)
+        const level = (lines[start].match(/^#+/) || ['##'])[0].length
+        let end = lines.length
+        for (let i = start + 1; i < lines.length; i += 1) {
+          const match = lines[i].match(/^(#{1,6})\s+/)
+          if (match !== null && match[1].length <= level) {
+            end = i
+            break
+          }
+        }
+        body = lines.slice(start, end).join('\n').trim()
+      }
+      const truncated = body.length > MAX_READ_CHARS
+      return { file, text: truncated ? `${body.slice(0, MAX_READ_CHARS)}\n…（已截断，全文共 ${body.length} 字）` : body, truncated }
+    },
+  }
+
+  const workflowReadTool = {
+    name: 'workflow_read',
+    description:
+      '读取一条已定义的工作流（或短期目标）的完整正文。工作流设为「自动」时，上下文里只有名字与首句组成的菜单——判断这一轮确实属于其中一条之后，先调它读全文再照它执行。',
+    parameters: toolSchema({
+      name: { type: 'string', required: true, description: '工作流的名字（或 id）。' },
+    }),
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { name: { type: 'string' }, kind: { type: 'string' }, body: { type: 'string' } },
+        required: ['name', 'body'],
+      },
+      render: (args, value) => [{ type: 'text', text: `## ${value.name}\n\n${value.body}` }],
+    },
+    execute: async (args) => {
+      const wanted = typeof args?.name === 'string' ? args.name.trim() : ''
+      if (wanted === '') throw new Error('要读哪一条工作流？传 name。')
+      for (const kind of ['workflows', 'goals']) {
+        const item = modes[kind].find((entry) => entry.name === wanted || entry.id === wanted)
+        if (item !== undefined) return { name: item.name, kind: kind === 'goals' ? 'goal' : 'workflow', body: item.body }
+      }
+      throw new Error(`没有叫「${wanted}」的工作流或短期目标。`)
+    },
+  }
+
   // `ctx.tools.register` is the same seat `@nanmicoder/dsh-agent-teams` uses
   // (`lib/tools.js:572`). The earlier `ctx.inject(['tools'], (scope) =>
   // scope.get('tools'))` form registered nothing at runtime — the tool never
@@ -1445,8 +1617,8 @@ export async function apply(ctx, config = {}) {
   // With the feature off the tool catalog is exactly 0.6.0's: a model that never
   // heard of 临时记忆 has no reason to write one.
   const toolDefinitions = tempEnabled
-    ? [suggestTool, doneTool, tempTool, tempDoneTool]
-    : [suggestTool, doneTool]
+    ? [suggestTool, doneTool, readTool, workflowReadTool, tempTool, tempDoneTool]
+    : [suggestTool, doneTool, readTool, workflowReadTool]
   for (const definition of toolDefinitions) {
     ctx.effect(() => ctx.tools.register(definition))
   }
@@ -1505,6 +1677,9 @@ export async function apply(ctx, config = {}) {
   // The temp working set is its own section with its own budget, so it needs its
   // own published string; both are refreshed together by `reload`.
   let tempText = ''
+  // The index of non-resident files. Small and stable by design: it is a menu,
+  // not content, and it must not churn between turns or the prompt cache misses.
+  let indexText = ''
   // What the last `render()` did to each section; the save reply reads it, so a
   // truncated or dropped section is never described as "injected".
   let lastReport
@@ -1518,15 +1693,26 @@ export async function apply(ctx, config = {}) {
     switchState = await readSwitch()
     autoCapture = switchState === null ? configAutoCapture : switchState
     const parts = []
+    const indexed = []
     lastDocs = new Map()
     for (const spec of SECTIONS) {
       const raw = await readFile(join(dir, spec.file), 'utf8').catch(() => '')
       const doc = parseDoc(raw)
       lastDocs.set(spec.file, doc)
+      const tier = tierOf(spec.file)
+      if (tier !== 'always') {
+        // Not resident: the section still shows up, but only as a line in the
+        // index. Its entries are deliberately absent from the render report —
+        // the panel must not claim a non-resident entry was injected.
+        const entries = flattenDoc(doc)
+        if (entries.length > 0) indexed.push({ spec, tier, count: entries.length, sample: entries[0].text })
+        continue
+      }
       const blocks = docBlocks(doc)
       if (blocks.some((block) => block.kind === 'entry')) parts.push({ file: spec.file, title: spec.title, blocks })
     }
     lastReport = render(parts, maxChars, dir)
+    indexText = indexSection(indexed)
     text = lastReport.text + (autoCapture ? AUTO_CAPTURE_NOTICE : '')
     // The temp store lives in this process, exactly like the suggestion store:
     // it is not re-read from disk on every poll. A hand edit of the JSON lands at
@@ -1569,6 +1755,17 @@ export async function apply(ctx, config = {}) {
     }),
   )
 
+  // The index of non-resident files: a separate section with its own tiny budget
+  // so a menu line never steals room from the rules people actually rely on.
+  ctx.effect(() =>
+    ctx.systemPrompt.section({
+      name: INDEX_SECTION_NAME,
+      order: INDEX_SECTION_ORDER,
+      interpolate: false,
+      text: () => indexText,
+    }),
+  )
+
   // A SECOND section rather than one more heading inside the first. Two reasons,
   // and neither is cosmetic: the long-term block's preamble says it is written by
   // the user (untrue for entries a model wrote), and its `maxChars` budget is the
@@ -1605,7 +1802,9 @@ export async function apply(ctx, config = {}) {
           name: WORKFLOW_SECTION_NAME,
           order: WORKFLOW_SECTION_ORDER,
           interpolate: false,
-          text: () => renderMode('当前工作流', workflowFor(sessionIdOf(agent))),
+          text: () =>
+            autoWorkflowText(sessionIdOf(agent)) ||
+            renderMode('当前工作流', workflowFor(sessionIdOf(agent))),
         })
         scope.systemPrompt.section({
           name: GOAL_SECTION_NAME,
@@ -1666,12 +1865,13 @@ export async function apply(ctx, config = {}) {
       for (const file of EDITABLE_FILES) {
         const content = await readFile(join(dir, file), 'utf8').catch(() => '')
         const doc = lastDocs.get(file) ?? parseDoc(content)
-        files.push({ file, content, doc, entries: flattenDoc(doc).length })
+        files.push({ file, content, doc, entries: flattenDoc(doc).length, tier: tierOf(file) })
       }
       return Response.json({
         ok: true,
         dir,
         files,
+        tiers,
         injection: panelReport(lastReport),
         suggestFile: suggestPath,
         // `source` tells the panel WHY the switch reads the way it does, so a
@@ -1691,6 +1891,7 @@ export async function apply(ctx, config = {}) {
       return Response.json({
         ok: true,
         text,
+        index: indexText,
         temp: tempEnabled ? tempText : '',
         budget: maxChars,
         tempBudget: tempMaxChars,
@@ -1698,6 +1899,20 @@ export async function apply(ctx, config = {}) {
         dropped: lastReport === undefined ? 0 : lastReport.dropped,
         at: Date.now(),
       })
+    }
+
+    // Switch one file between 常驻 / 索引 / 手动. This changes what is injected,
+    // so it goes through the same refresh path as a save.
+    if (action === 'setTier') {
+      const file = typeof payload.file === 'string' ? payload.file : ''
+      const tier = typeof payload.tier === 'string' ? payload.tier : ''
+      if (!EDITABLE_FILES.includes(file)) return Response.json({ ok: false, error: '不允许的记忆文件' }, { status: 400 })
+      if (!TIERS.includes(tier)) return Response.json({ ok: false, error: `未知的层级：${tier}` }, { status: 400 })
+      if (tier === 'always') delete tiers[file]
+      else tiers[file] = tier
+      await saveTiers()
+      await refresh()
+      return Response.json({ ok: true, file, tier, tiers, injection: panelReport(lastReport) })
     }
 
     // Read the waiting area. The agent can only ever add to it; only the panel
@@ -2033,7 +2248,12 @@ export async function apply(ctx, config = {}) {
         return Response.json({ ok: false, error: '类型必须是 workflow 或 goal' }, { status: 400 })
       }
       const id = typeof payload?.id === 'string' ? payload.id : ''
-      if (id !== '' && id !== NONE_PICK && !modeList(kind).some((item) => item.id === id)) {
+      if (
+        id !== '' &&
+        id !== NONE_PICK &&
+        !(kind === 'workflow' && id === AUTO_PICK) &&
+        !modeList(kind).some((item) => item.id === id)
+      ) {
         return Response.json({ ok: false, error: '找不到这一条' }, { status: 404 })
       }
       const pick = modes.sessions[sessionId] || {}

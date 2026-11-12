@@ -173,6 +173,34 @@ check('modes: "" goes back to following the default', sectionText(agentA, 'user-
 await call({ action: 'sessionMode', sessionId: 'sess-a', kind: 'goal', id: '__none__' })
 check('modes: a goal can be turned off explicitly too', sectionText(agentA, 'user-memory-goal') === '')
 
+// ---------- auto: the model gets a menu, not a body --------------------------
+await call({ action: 'modeDefault', id: '' })
+const longFlow = await call({
+  action: 'modeSave',
+  kind: 'workflow',
+  name: '长工作流',
+  body: '第一行是摘要。\n\n第二段：这里是很长的正文，只在读全文时才该出现。',
+})
+const autoPick = await call({ action: 'sessionMode', sessionId: 'sess-a', kind: 'workflow', id: '__auto__' })
+check('modes: "__auto__" is an accepted pick', autoPick.ok && autoPick.session.workflow === '__auto__' && autoPick.autoWorkflow === true)
+const menu = sectionText(agentA, 'user-memory-workflow')
+check('modes: auto injects a menu instead of the body', menu.includes('自动选择') && menu.includes('硬件模块验证（改）') && menu.includes('workflow_read'), menu)
+check('modes: the menu keeps only the first line of a long body', menu.includes('第一行是摘要') && !menu.includes('只在读全文时才该出现'), menu)
+const autoRead = box.tools.find((tool) => tool.name === 'workflow_read')
+const readBack = await autoRead.execute({ name: '硬件模块验证（改）' })
+check('modes: workflow_read returns the whole body', readBack.body.includes('用户自己接线，AI 只给最小 demo') && readBack.kind === 'workflow', JSON.stringify(readBack))
+const readGoal = await autoRead.execute({ name: '光电赛 A 题' })
+check('modes: workflow_read can read a goal too', readGoal.kind === 'goal' && readGoal.body.includes('光照测量'), JSON.stringify(readGoal))
+let readMissing = null
+try {
+  await autoRead.execute({ name: '不存在的工作流' })
+} catch (error) {
+  readMissing = error
+}
+check('modes: workflow_read refuses an unknown name', readMissing !== null)
+await call({ action: 'modeDelete', kind: 'workflow', id: longFlow.id })
+await call({ action: 'sessionMode', sessionId: 'sess-a', kind: 'workflow', id: '' })
+
 // ---------- deletion --------------------------------------------------------
 const removed = await call({ action: 'modeDelete', kind: 'workflow', id: flowId })
 check('modes: deleting a workflow clears it from the default', removed.ok && removed.defaultWorkflow === '' && removed.workflows.length === 0)

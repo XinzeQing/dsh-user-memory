@@ -100,14 +100,16 @@ const off = makeCtx()
 await apply(off.ctx, { dir: dir1 })
 check(
   'default: exactly one section (the long-term one)',
-  off.box.sections.length === 1 && off.box.sections[0].name === 'user-memory',
+  off.box.sections.length === 2 &&
+    off.box.sections[0].name === 'user-memory' &&
+    off.box.sections[1].name === 'user-memory-index',
   off.box.sections.map((s) => s.name).join(','),
 )
 check(
   'default: no temp tools registered',
   tool(off.box, 'temp_memory') === undefined && tool(off.box, 'temp_memory_done') === undefined,
 )
-check('default: the long-term tools are still there', off.box.tools.length === 2, String(off.box.tools.length))
+check('default: the long-term tools are still there', off.box.tools.length === 4, String(off.box.tools.length))
 check('default: no store file appears behind the user', (await hasStore()) === false)
 
 // ---------- 2. 打开：多出的一节，名字/顺序/工具都对 ----------
@@ -116,7 +118,9 @@ await apply(on.ctx, { dir: dir1, tempMemory: true })
 const tempSection = on.box.sections.find((entry) => entry.name === 'user-memory-temp')
 check(
   'on: two sections, long-term first',
-  on.box.sections.length === 2 && on.box.sections[0].name === 'user-memory',
+  on.box.sections.length === 3 &&
+    on.box.sections[0].name === 'user-memory' &&
+    on.box.sections[1].name === 'user-memory-index',
   on.box.sections.map((s) => s.name).join(','),
 )
 check('on: temp section order sits just below the long-term block', tempSection.order === -490)

@@ -165,6 +165,9 @@ const reportFor = (file) => ({
   ],
 })
 
+// Per-file injection tier (常驻 / 索引 / 手动), served by the host.
+const tiers = {}
+
 function route(payload) {
   sent.push(payload)
   if (payload.action === 'load') {
@@ -176,10 +179,16 @@ function route(payload) {
         content: '',
         doc: docs[file] || { title: '', comments: [], preamble: [], groups: [] },
         entries: [],
+        tier: tiers[file] || 'always',
       })),
+      tiers: Object.assign({}, tiers),
       injection: reportFor('rules-must.md'),
       autoCapture: capture,
     }
+  }
+  if (payload.action === 'setTier') {
+    tiers[payload.file] = payload.tier
+    return { ok: true, file: payload.file, tier: payload.tier, tiers: Object.assign({}, tiers), injection: reportFor(payload.file) }
   }
   if (payload.action === 'preview') {
     return {
@@ -852,6 +861,33 @@ check(
 )
 await flush(() => { iconRoot.unmount() })
 iconHost.remove()
+
+// ---------- 10.9 tiers: one select per file, and it talks to the host -------
+await click(buttonByText('设置'))
+const tierSelects = [...container.querySelectorAll('select.umem-chip-select')]
+check('panel: settings has one tier select per file', tierSelects.length >= 5, String(tierSelects.length))
+const agentLabel = [...container.querySelectorAll('label')].find(
+  (el) => el.textContent.includes('agent.md') && el.querySelector('select.umem-chip-select') !== null,
+)
+const agentSelect = agentLabel === undefined ? null : agentLabel.querySelector('select.umem-chip-select')
+check('panel: a file starts resident', agentSelect !== null && agentSelect.value === 'always', agentSelect === null ? 'MISSING' : agentSelect.value)
+await flush(() => {
+  const setter = Object.getOwnPropertyDescriptor(w.HTMLSelectElement.prototype, 'value').set
+  setter.call(agentSelect, 'index')
+  agentSelect.dispatchEvent(new w.Event('change', { bubbles: true }))
+})
+check(
+  'panel: changing the tier sends setTier',
+  sent.some((p) => p.action === 'setTier' && p.file === 'agent.md' && p.tier === 'index'),
+  JSON.stringify(sent.filter((p) => p.action === 'setTier')),
+)
+check('panel: the change is explained in words', text().includes('改为索引'), text().slice(0, 160))
+await flush(() => {
+  const setter = Object.getOwnPropertyDescriptor(w.HTMLSelectElement.prototype, 'value').set
+  setter.call(agentSelect, 'always')
+  agentSelect.dispatchEvent(new w.Event('change', { bubbles: true }))
+})
+check('panel: it can be switched back to resident', tiers['agent.md'] === 'always', JSON.stringify(tiers))
 
 // ---------- 11. the composer chip falls back to a select ----------
 // The primitive menu is not resolvable in this test (and may be missing in an
