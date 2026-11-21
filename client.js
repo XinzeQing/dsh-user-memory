@@ -6,7 +6,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
-    const { useCallback, useEffect, useState } = React;
+    const { useCallback, useEffect, useMemo, useRef, useState } = React;
 
     // The harness' own menu primitive, so the chip looks and behaves like the
     // agent-preset seat instead of hand-rolling a popover. Missing (older shell,
@@ -20,6 +20,28 @@ window.__ModuleLoader__.load({
       Menu = null;
     }
 
+    // 记忆海是全屏浮层。挂到 body 上，而不是挂在面板的根里：面板外面那几层
+    // 宿主容器可能带 transform/filter/contain，position:fixed 会被它们收编成
+    // 那个盒子的子元素，z-index 再大也盖不住宿主自己的标题栏（左上角叠字）。
+    // 拿不到 react-dom 就退回原位渲染——难看一点，但不会整个面板崩掉。
+    let ReactDOM = null;
+    try {
+      ReactDOM = require('react-dom');
+    } catch (error) {
+      ReactDOM = null;
+    }
+    const renderOverlay = function (children) {
+      if (
+        ReactDOM &&
+        typeof ReactDOM.createPortal === 'function' &&
+        typeof document !== 'undefined' &&
+        document.body
+      ) {
+        return ReactDOM.createPortal(children, document.body);
+      }
+      return children;
+    };
+
     const ROUTE = '/api/dsh-user-memory';
     const PANEL_ID = 'user-memory';
     const PANEL_ORDER = 40;
@@ -28,7 +50,14 @@ window.__ModuleLoader__.load({
     // The other pseudo-tab: the temporary working set. Same shape as the other
     // keys on purpose — the panel's dirty/active logic keys off `file`.
     const TEMP_KEY = '__temp__';
-    // The third pseudo-tab: the two lists the session chips pick from.
+    // The two lists the session chips pick from, one pseudo-tab each (0.9.1).
+    // They still share modes.json: a workflow says how the AI should work, a goal
+    // says what this conversation is for, and a long workflow list used to push
+    // every goal several screens down the same page.
+    const WORKFLOW_KEY = '__workflow__';
+    const GOAL_KEY = '__goal__';
+    // Pre-0.9.1 the two lists shared this one tab. It stays declared only so an
+    // old profile still carrying it (remembered tab, hidden list) lands right.
     const MODES_KEY = '__modes__';
     // Where the panel opens, and where it comes back to. 临时记忆 is the tab the
     // user acts on most of the time; landing on 必须遵守 is just the first file in
@@ -42,29 +71,48 @@ window.__ModuleLoader__.load({
     const UI_KEY = 'dsh-user-memory:ui';
     const PRESETS = [
       { id: 'all', title: '全部', hidden: [] },
-      { id: 'simple', title: '简洁', hidden: ['log.md', MODES_KEY, TEMP_KEY] },
+      { id: 'simple', title: '简洁', hidden: ['log.md', WORKFLOW_KEY, GOAL_KEY, TEMP_KEY] },
       { id: 'work', title: '工作', hidden: ['log.md'] },
       { id: 'game', title: '游戏', hidden: ['log.md', 'rules-must.md', 'agent.md', 'rules-should.md'] },
     ];
+    // 0.9.1 把「工作流 / 目标」一页拆成两页。旧档案里记的可能是合页的 key，
+    // 读进来时展开成两个新 key：藏起来的仍然是藏起来的，不会因为拆页突然冒出来。
+    const expandLegacyTab = (list) => {
+      const next = [];
+      for (const value of list) {
+        if (value === MODES_KEY) next.push(WORKFLOW_KEY, GOAL_KEY);
+        else next.push(value);
+      }
+      return next;
+    };
     const readUi = () => {
       try {
         const raw = window.localStorage.getItem(UI_KEY);
         const parsed = raw === null ? null : JSON.parse(raw);
         if (parsed && Array.isArray(parsed.hidden)) {
           return {
-            hidden: parsed.hidden.filter((value) => typeof value === 'string'),
+            hidden: expandLegacyTab(parsed.hidden.filter((value) => typeof value === 'string')),
             preset: typeof parsed.preset === 'string' ? parsed.preset : 'custom',
             // Red dot on the sidebar icon. On by default: a waiting suggestion is
             // exactly the kind of thing that stays invisible unless something
             // points at it. Purely a panel hint — it never touches the injected
             // text, so the prompt stays byte-identical.
             dot: parsed.dot !== false,
+            // 记忆海里按分类隐藏（「工作流」「目标」）。它和标签页显隐是两回事：
+            // 藏起来的只是那片星，条目本身还在，编辑页照旧。
+            seaHidden: Array.isArray(parsed.seaHidden)
+              ? parsed.seaHidden.filter((value) => typeof value === 'string')
+              : [],
+            // 会话输入框旁的两个 chip 也可以收起来（'workflow' / 'goal'）。
+            chips: Array.isArray(parsed.chips)
+              ? parsed.chips.filter((value) => value === 'workflow' || value === 'goal')
+              : [],
           };
         }
       } catch (error) {
         /* no storage: every tab stays visible */
       }
-      return { hidden: [], preset: 'all', dot: true };
+      return { hidden: [], preset: 'all', dot: true, seaHidden: [], chips: [] };
     };
     const writeUi = (ui) => {
       try {
@@ -106,8 +154,12 @@ window.__ModuleLoader__.load({
     // because it is the one with a default and the one picked in most sessions.
     const WORKFLOW_CHIP_ID = 'user-memory-workflow';
     const GOAL_CHIP_ID = 'user-memory-goal';
+    const STEP_CHIP_ID = 'user-memory-step';
     const WORKFLOW_CHIP_ORDER = 20;
     const GOAL_CHIP_ORDER = 21;
+    const STEP_CHIP_ORDER = 22;
+    // 菜单最后一项：收起这个 chip。收起来以后靠面板设置再打开。
+    const HIDE_CHIP = '__hide_chip__';
     // The server's sentinel for "deliberately no workflow", as opposed to "" =
     // follow the deployment default. A goal uses "" and this value alike: no goal.
     const NONE_PICK = '__none__';
@@ -124,16 +176,17 @@ window.__ModuleLoader__.load({
       { file: 'log.md', title: '变更日志', hint: '只给用户自己记账，不注入' },
     ];
 
-    // Tabs = the editable files, plus the two pseudo-tabs: the temporary
-    // working set, and the waiting area where I propose and only the user's
-    // click decides.
+    // Tabs = the editable files, plus the pseudo-tabs: the temporary working set,
+    // the two lists the session chips pick from, the waiting area where I propose
+    // and only the user's click decides, and the view settings.
     const TABS = FILES.concat([
       {
         file: TEMP_KEY,
         title: '临时记忆',
         hint: '跨对话交接、阶段目标、等待项。只在用户要求时写入；标成完成后立刻从注入里消失（数据留在归档里，可恢复）',
       },
-      { file: MODES_KEY, title: '工作流 / 目标', hint: '这里写多套工作流和短期目标，会话里用输入框上方的两个小按钮选；工作流可设默认，短期目标不选就不注入' },
+      { file: WORKFLOW_KEY, title: '工作流', hint: '多套「AI 该怎么干活」的做法，可设一个默认；会话里用输入框上方的小按钮选' },
+      { file: GOAL_KEY, title: '短期目标', hint: '这个会话要完成什么；没有默认，不选就完全不注入' },
       { file: PENDING_KEY, title: '待确认', hint: 'AI 提议，用户点「采纳」才会写进记忆；采纳后到 AI 下一轮开跑之前可以撤销' },
       { file: SETTINGS_KEY, title: '设置', hint: '标签页显隐与预设。只改变面板看不看得到，不影响注入——藏起来的记忆照样会进上下文' },
     ]);
@@ -142,10 +195,17 @@ window.__ModuleLoader__.load({
     // a panel that cannot remember a tab is a nuisance, not an error: every
     // access degrades to the default instead of breaking the render.
     const isKnownTab = (value) => TABS.some((entry) => entry.file === value);
+    // 旧版本把工作流和短期目标记成同一个 `__modes__`。那个 key 现在不是一个
+    // 分页了，但记住的「上次停在哪」不该因此被丢掉：落到工作流那页，用户一看
+    // 就知道旁边多出了短期目标一页。
+    const legacyTab = (value) => (value === MODES_KEY ? WORKFLOW_KEY : value);
     const readActiveTab = () => {
       try {
         const saved = window.localStorage.getItem(ACTIVE_TAB_KEY);
-        if (typeof saved === 'string' && isKnownTab(saved)) return saved;
+        if (typeof saved === 'string') {
+          const mapped = legacyTab(saved);
+          if (isKnownTab(mapped)) return mapped;
+        }
       } catch (error) {
         /* no storage: fall through to the default */
       }
@@ -214,6 +274,7 @@ window.__ModuleLoader__.load({
       '.umem-msg{font-size:12px;color:var(--dsw-alias-label-tertiary);}',
       '.umem-msg[data-kind="ok"]{color:var(--dsw-alias-state-success-primary);}',
       '.umem-msg[data-kind="err"]{color:var(--dsw-alias-state-error-primary);}',
+      '.umem-msg[data-warn="1"]{color:var(--dsw-alias-state-warn-primary);}',
       '.umem-center{flex:1;display:flex;align-items:center;justify-content:center;padding:40px;color:var(--dsw-alias-label-secondary);font-size:13px;text-align:center;line-height:1.9;}',
       '.umem-count{display:inline-block;min-width:16px;margin-left:6px;padding:0 5px;border-radius:9px;background:var(--dsw-alias-label-primary,#2b3440);color:var(--dsw-alias-bg-base,#fff);font-size:11px;font-weight:600;line-height:16px;text-align:center;}',
       '.umem-body[data-flat="1"]{padding:10px 24px 0;}',
@@ -257,12 +318,77 @@ window.__ModuleLoader__.load({
       '.umem-chip-kind{flex:none;color:var(--dsw-alias-label-tertiary);}',
       '.umem-chip-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
       '.umem-chip-select{max-width:180px;height:28px;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);font-family:inherit;font-size:13px;}',
-      // The 工作流 / 目标 tab: two sections of cards, each card open in place.
+      // The 工作流 tab and the 短期目标 tab: one list of cards per page, each card
+      // opens in place. Both pages render the same CSS — the split is data-level.
       '.umem-modes{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:18px;}',
       '.umem-modesec{display:flex;flex-direction:column;gap:10px;}',
       '.umem-sectitle{display:flex;align-items:baseline;gap:10px;font-size:13px;font-weight:600;margin:0;}',
       '.umem-sectitle .umem-sub{font-weight:400;}',
       '.umem-modebody{margin:6px 0 0;white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.7;color:var(--dsw-alias-label-secondary);}',
+      // 工作流正文的树状预览：骨架层级一眼可见，点标题折叠。只影响「看」，
+      // 注入给模型的仍是 textarea 里的原文。
+      '.umem-tree{margin:6px 0 0;font-size:12.5px;line-height:1.6;color:var(--dsw-alias-label-secondary);}',
+      '.umem-trow{display:flex;gap:5px;align-items:flex-start;padding:1px 0;}',
+      '.umem-trow[data-lv="1"]{padding-left:14px;}',
+      '.umem-trow[data-lv="2"]{padding-left:28px;}',
+      '.umem-trow[data-lv="3"]{padding-left:42px;}',
+      '.umem-tbtn{flex:none;width:14px;padding:0;border:0;background:none;color:var(--dsw-alias-label-tertiary);font-family:inherit;font-size:10px;line-height:20px;cursor:pointer;}',
+      '.umem-tlabel{min-width:0;white-space:pre-wrap;word-break:break-word;}',
+      '.umem-trow[data-head="1"] .umem-tlabel{font-weight:600;color:var(--dsw-alias-label-primary);}',
+      '.umem-trow[data-item="1"] .umem-tlabel::before{content:"· ";color:var(--dsw-alias-label-tertiary);}',
+      // 步骤图：详情文件里那些 `## 步骤号` 的投影。点阵底 + 从左往右排（跟流程
+      // 走的方向一致），窄侧栏放不下就横向滚动，另配缩放；坐标每次按拓扑层次
+      // 现算，不存位置，所以图和 markdown 永远一致。
+      // 边框用品牌色：卡片里那块图和正文一眼能分开。
+      '.umem-graphwrap{margin:8px 0 0;border:1px solid var(--dsw-alias-brand-primary);border-radius:8px;overflow:auto;background-color:var(--dsw-alias-bg-l1);background-image:radial-gradient(var(--dsw-alias-border-l2) 1px, transparent 1px);background-size:14px 14px;}',
+      '.umem-graph{display:block;}',
+      '.umem-graphtool{display:flex;gap:6px;align-items:center;margin:8px 0 0;}',
+      '.umem-graphtool .umem-mini{border:1px solid var(--dsw-alias-border-l2);border-radius:6px;padding:1px 8px;line-height:18px;color:var(--dsw-alias-label-secondary);}',
+      '.umem-graphtool .umem-mini:hover{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary);}',
+      '.umem-graphzoom{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary);}',
+      '.umem-linkbtn{border:1px solid var(--dsw-alias-border-l2);border-radius:6px;padding:1px 8px;line-height:18px;color:var(--dsw-alias-label-secondary);background:transparent;cursor:pointer;font-family:inherit;font-size:12px;}',
+      '.umem-linkbtn:hover{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary);}',
+      '.umem-linkbtn:disabled{opacity:.45;cursor:default;}',
+      '.umem-gbox{fill:var(--dsw-alias-bg-base);stroke:var(--dsw-alias-border-l2);stroke-width:1;}',
+      '.umem-gnode{cursor:pointer;}',
+      '.umem-gnode:hover .umem-gbox{stroke:var(--dsw-alias-brand-primary);}',
+      '.umem-gnode[data-picked="1"] .umem-gbox{stroke:var(--dsw-alias-brand-primary);stroke-width:2;}',
+      '.umem-gnode[data-broken="1"] .umem-gbox{stroke:var(--dsw-alias-state-error-primary);stroke-dasharray:4 3;}',
+      '.umem-gid{font-size:11px;font-weight:600;fill:var(--dsw-alias-label-primary);font-family:inherit;}',
+      '.umem-gtitle{font-size:11px;fill:var(--dsw-alias-label-secondary);font-family:inherit;}',
+      '.umem-ggate{font-size:10px;fill:var(--dsw-alias-state-warn-primary);text-anchor:end;font-family:inherit;}',
+      '.umem-gedge{fill:none;stroke:var(--dsw-alias-label-tertiary);stroke-width:1.4;}',
+      '.umem-gedge[data-back="1"]{stroke-dasharray:4 3;stroke:var(--dsw-alias-brand-primary);}',
+      '.umem-gedge[data-warn="1"]{stroke-dasharray:2 3;stroke:var(--dsw-alias-state-warn-primary);}',
+      // 线太细点不中：上面盖一条透明的宽命中带，点它等于点这条边。
+      '.umem-gedgehit{fill:none;stroke:transparent;stroke-width:14;pointer-events:stroke;cursor:pointer;}',
+      '.umem-gedge[data-seled="1"]{stroke:var(--dsw-alias-brand-primary);stroke-width:2.4;}',
+      '.umem-stepedit{margin:8px 0 0;padding:8px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;display:flex;flex-direction:column;gap:6px;}',
+      '.umem-stepedit textarea{width:100%;box-sizing:border-box;font-family:inherit;font-size:12.5px;line-height:1.6;padding:6px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);resize:vertical;}',
+      '.umem-badge[data-warn="1"]{background:var(--dsw-alias-state-warn-primary);color:var(--dsw-alias-bg-base);}',
+      // 记忆海：一块自己的夜空。这是全屏浮层，不跟 DSH 主题走——深底才能
+      // 分出星点的远近明暗；面板其余部分仍然用主题 token，不受影响。
+      '.umem-sea{position:fixed;inset:0;z-index:2147483000;background:#05060b;color:#cfd6e4;overflow:hidden;}',
+      '.umem-sea canvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:default;touch-action:none;}',
+      '.umem-seatop{position:absolute;top:18px;left:20px;max-width:440px;pointer-events:none;}',
+      '.umem-seatop h2{margin:0 0 4px;font-size:16px;font-weight:600;letter-spacing:.14em;color:#9fc1ff;}',
+      '.umem-seasub{font-size:12px;color:#6d7891;line-height:1.6;}',
+      '.umem-seastats{margin-top:8px;display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#8e9ab5;}',
+      '.umem-seastats b{color:#dbe6ff;font-weight:600;}',
+      '.umem-seaclose{position:absolute;top:56px;right:26px;border:1px solid rgba(120,160,255,.25);background:rgba(10,13,22,.72);color:#b8c9ee;border-radius:8px;padding:6px 12px;font-size:12px;cursor:pointer;font-family:inherit;}',
+      '.umem-seaclose:hover{background:rgba(120,160,255,.2);color:#fff;}',
+      '.umem-sealegend{position:absolute;left:20px;bottom:18px;display:flex;gap:6px;flex-wrap:wrap;max-width:62vw;}',
+      '.umem-seachip{display:inline-flex;align-items:center;gap:6px;border:1px solid rgba(120,160,255,.18);background:rgba(10,13,22,.72);color:#9aa6c2;border-radius:999px;padding:3px 10px;font-size:11.5px;cursor:pointer;font-family:inherit;}',
+      '.umem-seachip[data-on="1"]{color:#e8eeff;border-color:rgba(120,160,255,.5);}',
+      '.umem-seachip[data-on="0"]{opacity:.45;}',
+      '.umem-seadot{width:7px;height:7px;border-radius:50%;}',
+      '.umem-seacount{color:#6d7891;}',
+      '.umem-seahint{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);font-size:12px;color:#4d566d;pointer-events:none;white-space:nowrap;}',
+      '.umem-seacard{position:absolute;right:20px;top:100px;bottom:64px;width:320px;display:flex;flex-direction:column;border:1px solid rgba(120,160,255,.18);background:rgba(10,13,22,.86);border-radius:12px;padding:14px;box-sizing:border-box;}',
+      '.umem-seakind{font-size:11px;letter-spacing:.08em;color:#6d7891;}',
+      '.umem-seatext{margin:8px 0 0;font-size:13.5px;line-height:1.7;color:#e8eeff;white-space:pre-wrap;word-break:break-word;overflow:auto;flex:1;}',
+      '.umem-seameta{margin-top:10px;display:flex;gap:10px;flex-wrap:wrap;color:#7f8aa5;font-size:12px;}',
+      '.umem-seabad{position:absolute;inset:0;display:grid;place-items:center;color:#ff9a9a;font-size:13px;pointer-events:none;}',
       '.umem-modecard[data-on="1"]{border-color:var(--dsw-alias-brand-primary);}',
       '.umem-btnRow{display:flex;gap:8px;flex-wrap:wrap;align-items:center;}',
       '.umem-mini{border:none;background:transparent;color:var(--dsw-alias-label-tertiary);font-family:inherit;font-size:12px;cursor:pointer;padding:2px 4px;border-radius:5px;}',
@@ -360,9 +486,803 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // 工作流正文的大纲解析。只用于「看」——注入给模型的始终是原文，树只是
+    // 把 `##` 标题、`-` 列表和缩进画出来，让人一眼看出骨架长什么样。
+    // 一行一个记录，不做 children 树：折叠时靠 level 判断「它的区域到哪结束」。
+    function outlineRows(text) {
+      const rows = [];
+      const lines = String(text || '').split(/\r?\n/);
+      let headLevel = 0;
+      for (const raw of lines) {
+        const line = raw.replace(/\s+$/, '');
+        if (line.trim() === '') continue;
+        const heading = line.match(/^(#{1,6})\s+(.*)$/);
+        if (heading) {
+          headLevel = Math.min(3, heading[1].length - 1);
+          rows.push({ level: headLevel, kind: 'head', text: heading[2].trim() });
+          continue;
+        }
+        const item = line.match(/^([\t ]*)[-*]\s+(.*)$/);
+        if (item) {
+          const indent = item[1].replace(/\t/g, '  ').length;
+          rows.push({ level: Math.min(3, headLevel + 1 + Math.floor(indent / 2)), kind: 'item', text: item[2].trim() });
+          continue;
+        }
+        rows.push({ level: Math.min(3, headLevel), kind: 'text', text: line.trim() });
+      }
+      return rows;
+    }
+
+    // 被折叠的标题盖住的行不画。一个标题的「区域」到下一个同级或更高级的标题
+    // 为止——markdown 本来就是这个语义。
+    function visibleOutline(rows, collapsed) {
+      const out = [];
+      let hidden = -1;
+      for (let index = 0; index < rows.length; index += 1) {
+        const row = rows[index];
+        if (hidden >= 0) {
+          if (row.kind === 'head' && row.level <= hidden) hidden = -1;
+          else continue;
+        }
+        out.push(index);
+        if (row.kind === 'head' && collapsed[index] === true) hidden = row.level;
+      }
+      return out;
+    }
+
+    const MAX_TREE_ROWS = 400;
+
+    function ModeTree(props) {
+      const rows = outlineRows(props.text);
+      const [collapsed, setCollapsed] = useState({});
+      if (rows.length === 0) return null;
+      const shown = visibleOutline(rows, collapsed);
+      const cut = shown.length > MAX_TREE_ROWS;
+      const list = cut ? shown.slice(0, MAX_TREE_ROWS) : shown;
+      const toggle = function (index) {
+        setCollapsed(function (prev) {
+          const next = Object.assign({}, prev);
+          if (next[index] === true) delete next[index];
+          else next[index] = true;
+          return next;
+        });
+      };
+      const nodes = list.map(function (index) {
+        const row = rows[index];
+        const hasKids =
+          row.kind === 'head' &&
+          index + 1 < rows.length &&
+          !(rows[index + 1].kind === 'head' && rows[index + 1].level <= row.level);
+        return h(
+          'div',
+          { key: index, className: 'umem-trow', 'data-lv': String(row.level), 'data-head': row.kind === 'head' ? '1' : '0', 'data-item': row.kind === 'item' ? '1' : '0' },
+          hasKids
+            ? h(
+                'button',
+                {
+                  className: 'umem-tbtn',
+                  title: collapsed[index] === true ? '展开' : '折叠',
+                  onClick: function () { toggle(index); },
+                },
+                collapsed[index] === true ? '▸' : '▾',
+              )
+            : h('span', { className: 'umem-tbtn' }),
+          h('span', { className: 'umem-tlabel' }, row.text),
+        );
+      });
+      return h(
+        'div',
+        { className: 'umem-tree' },
+        nodes,
+        cut ? h('div', { className: 'umem-msg' }, '（只画了前 ' + MAX_TREE_ROWS + ' 行，其余在正文里看）') : null,
+      );
+    }
+
+    // ---------- 步骤图：把详情文件画成一张从上往下的流程图 ----------
+    // 文本是真相，图是投影：节点 = `## 步骤号 标题`，边 = 标题下的 `next:`，
+    // 没写 next: 的步骤按文件顺序串成一条链（单链零成本）。坐标每次按拓扑
+    // 层次现算、不落盘，所以图永远不会和 markdown 不一致，改文字图就跟着变。
+    const GRAPH_NODE_W = 152;
+    const GRAPH_NODE_H = 54;
+    const GRAPH_GAP_X = 18;
+    const GRAPH_GAP_Y = 46;
+    const GRAPH_PAD = 14;
+    // 与 host 的 STEP_END_IDS 同义：这些出边意思是「到此为止」，不是某个步骤。
+    const GRAPH_END = ['-', 'end', '结束'];
+
+    // 括号里的逗号属于条件，不是分支分隔符（和 host 的 splitEdgePieces 同规则）。
+    function splitEdges(value) {
+      const out = [];
+      let depth = 0;
+      let piece = '';
+      for (const ch of String(value || '')) {
+        if (ch === '（' || ch === '(') {
+          depth += 1;
+          piece += ch;
+        } else if (ch === '）' || ch === ')') {
+          depth = Math.max(0, depth - 1);
+          piece += ch;
+        } else if (depth === 0 && '|｜,，;；'.includes(ch)) {
+          out.push(piece);
+          piece = '';
+        } else {
+          piece += ch;
+        }
+      }
+      out.push(piece);
+      return out;
+    }
+
+    function stepTargets(value) {
+      const out = [];
+      for (const piece of splitEdges(value)) {
+        const text = piece.trim();
+        if (text === '') continue;
+        let id = text;
+        let when = '';
+        const bracket = text.match(/^(.*?)\s*[（(]\s*(.*?)\s*[）)]\s*$/);
+        if (bracket) {
+          id = bracket[1].trim();
+          when = bracket[2].trim();
+        }
+        const colon = id.match(/^([^\s:：]+?)\s*[:：]\s*(.+)$/);
+        if (colon && when === '') {
+          id = colon[1].trim();
+          when = colon[2].trim();
+        }
+        if (id !== '') out.push({ id: id, when: when });
+      }
+      return out;
+    }
+
+    // 与 host 的 detailNodes 同一套规则：只在标题下面、正文第一行之前认
+    // `next:` / `gate:`，正文里的同名文字原样留着。
+    function stepNodes(text) {
+      const nodes = [];
+      let current = null;
+      let header = false;
+      for (const raw of String(text || '').split(/\r?\n/)) {
+        const heading = raw.match(/^(#{2,3})\s+(.*)$/);
+        if (heading) {
+          const title = heading[2].trim();
+          current = { id: title.split(/\s+/)[0], title: title, body: [], next: [], gate: '' };
+          nodes.push(current);
+          header = true;
+          continue;
+        }
+        if (current === null) continue;
+        if (header && raw.trim() !== '') {
+          const next = raw.match(/^\s*next\s*[:：]\s*(.*)$/i);
+          if (next) {
+            current.next = stepTargets(next[1]);
+            continue;
+          }
+          const gate = raw.match(/^\s*gate\s*[:：]\s*(.*)$/i);
+          if (gate) {
+            current.gate = gate[1].trim();
+            continue;
+          }
+          header = false;
+        }
+        current.body.push(raw);
+      }
+      return nodes.map(function (node) {
+        return Object.assign({}, node, { body: node.body.join('\n').trim() });
+      });
+    }
+
+    function stepLayout(nodes) {
+      const known = {};
+      nodes.forEach(function (node) { known[node.id] = true; });
+      const edges = [];
+      nodes.forEach(function (node, index) {
+        const targets = node.next.length > 0
+          ? node.next
+          : index + 1 < nodes.length ? [{ id: nodes[index + 1].id, when: '' }] : [];
+        targets.forEach(function (target) {
+          if (GRAPH_END.indexOf(target.id) >= 0) {
+            edges.push({ from: node.id, to: target.id, when: target.when, broken: false, end: true });
+            return;
+          }
+          edges.push({ from: node.id, to: target.id, when: target.when, broken: known[target.id] !== true, end: false });
+        });
+      });
+      // 分叉时每条出边都该带条件：留空的那条，模型只能猜。只标黄线，不拦保存。
+      const outCount = {};
+      edges.forEach(function (edge) {
+        if (edge.end || edge.broken) return;
+        outCount[edge.from] = (outCount[edge.from] || 0) + 1;
+      });
+      edges.forEach(function (edge) {
+        edge.warn = !edge.end && !edge.broken && String(edge.when || '').trim() === '' && (outCount[edge.from] || 0) > 1;
+      });
+      // 层次 = 最长路。环里的边照样记着，只是不再抬高层次——它会被画成
+      // 右边那条虚线回边，正是「做完 4a 回到 2b」想要的样子。
+      const layer = {};
+      nodes.forEach(function (node) { layer[node.id] = 0; });
+      for (let pass = 0; pass <= nodes.length; pass += 1) {
+        let changed = false;
+        edges.forEach(function (edge) {
+          if (edge.broken || edge.end) return;
+          const want = layer[edge.from] + 1;
+          if (want > layer[edge.to] && want <= nodes.length) {
+            layer[edge.to] = want;
+            changed = true;
+          }
+        });
+        if (!changed) break;
+      }
+      const rows = {};
+      let broken = {};
+      edges.forEach(function (edge) { if (edge.broken) broken[edge.from] = true; });
+      nodes.forEach(function (node) {
+        if (!rows[layer[node.id]]) rows[layer[node.id]] = [];
+        rows[layer[node.id]].push(node.id);
+      });
+      const placed = [];
+      const levels = Object.keys(rows).map(Number).sort(function (a, b) { return a - b; });
+      let widest = 1;
+      // 横向：层次决定列（左→右），同一层的多个节点竖着排。回边从底部绕，
+      // 所以底部留一条 34px 的走线带。
+      levels.forEach(function (level) {
+        widest = Math.max(widest, rows[level].length);
+        rows[level].forEach(function (id, row) {
+          placed.push({
+            id: id,
+            layer: level,
+            x: GRAPH_PAD + level * (GRAPH_NODE_W + GRAPH_GAP_X),
+            y: GRAPH_PAD + row * (GRAPH_NODE_H + GRAPH_GAP_Y),
+          });
+        });
+      });
+      const back = edges.some(function (edge) {
+        return !edge.broken && !edge.end && layer[edge.to] <= layer[edge.from];
+      });
+      return {
+        nodes: placed,
+        edges: edges,
+        broken: broken,
+        width: GRAPH_PAD * 2 + levels.length * (GRAPH_NODE_W + GRAPH_GAP_X) - GRAPH_GAP_X,
+        height: GRAPH_PAD * 2 + widest * (GRAPH_NODE_H + GRAPH_GAP_Y) - GRAPH_GAP_Y + (back ? 34 : 0),
+      };
+    }
+
+    function clipTitle(title, max) {
+      const chars = Array.from(title);
+      return chars.length > max ? chars.slice(0, max).join('') + '…' : title;
+    }
+
+    function StepGraph(props) {
+      // 缩放是这张图的观看方式，不进 markdown、也不进 modes.json：刷新或换会话
+      // 回到 100%，图本身永远由文本现算。
+      const [zoom, setZoom] = useState(1);
+      const wrapRef = useRef(null);
+      const nodes = stepNodes(props.text);
+      // 空详情也要在编辑表单里留个「加一步」的入口，所以 onAdd 在就不早退。
+      if (nodes.length === 0 && !props.onAdd) return null;
+      const picked = typeof props.picked === 'string' ? props.picked : '';
+      const layout = nodes.length === 0
+        ? { nodes: [], edges: [], broken: {}, width: 0, height: 0 }
+        : stepLayout(nodes);
+      const applyZoom = function (next) {
+        const clamped = Math.min(2, Math.max(0.35, next));
+        setZoom(Math.round(clamped * 100) / 100);
+      };
+      const fitZoom = function () {
+        const wrap = wrapRef.current;
+        if (wrap === null || wrap.clientWidth === 0 || layout.width === 0) return;
+        applyZoom((wrap.clientWidth - 4) / layout.width);
+      };
+      const byId = {};
+      layout.nodes.forEach(function (item) { byId[item.id] = item; });
+      const paths = layout.edges.map(function (edge, index) {
+        if (edge.broken || edge.end) return null;
+        const from = byId[edge.from];
+        const to = byId[edge.to];
+        if (from === undefined || to === undefined) return null;
+        const isBack = to.layer <= from.layer;
+        let d;
+        if (isBack) {
+          // 回边从底部走线带绕：源节点下边出去、下到带里、横到目标列、顶进目标下边。
+          const ry = layout.height - 8;
+          const sx = from.x + GRAPH_NODE_W / 2;
+          const tx = to.x + GRAPH_NODE_W / 2;
+          d = 'M' + sx + ',' + (from.y + GRAPH_NODE_H) + ' V' + ry + ' H' + tx + ' V' + (to.y + GRAPH_NODE_H);
+        } else {
+          // 横向走线：右边出、左边进，控制点都沿水平方向拉。
+          const x1 = from.x + GRAPH_NODE_W;
+          const y1 = from.y + GRAPH_NODE_H / 2;
+          const x2 = to.x;
+          const y2 = to.y + GRAPH_NODE_H / 2;
+          const mid = Math.max(18, (x2 - x1) / 2);
+          d = 'M' + x1 + ',' + y1 + ' C' + (x1 + mid) + ',' + y1 + ' ' + (x2 - mid) + ',' + y2 + ' ' + x2 + ',' + y2;
+        }
+        const seled = props.edge && props.edge.from === edge.from && props.edge.to === edge.to;
+        const pick = function (event) {
+          if (event && event.stopPropagation) event.stopPropagation();
+          if (props.onPickEdge) props.onPickEdge({ from: edge.from, to: edge.to });
+        };
+        return [
+          h('path', {
+            key: 'ge' + index,
+            className: 'umem-gedge',
+            'data-back': isBack ? '1' : '0',
+            'data-warn': edge.warn ? '1' : '0',
+            'data-seled': seled ? '1' : '0',
+            d: d,
+          }),
+          h('path', { key: 'gh' + index, className: 'umem-gedgehit', d: d, onClick: pick }),
+        ];
+      });
+      const boxes = layout.nodes.map(function (item) {
+        const node = nodes.filter(function (entry) { return entry.id === item.id; })[0];
+        return h(
+          'g',
+          {
+            key: 'gn' + item.id,
+            className: 'umem-gnode',
+            transform: 'translate(' + item.x + ',' + item.y + ')',
+            'data-picked': item.id === picked ? '1' : '0',
+            'data-broken': layout.broken[item.id] ? '1' : '0',
+            onClick: function () { if (props.onPick) props.onPick(item.id); },
+          },
+          h('rect', { className: 'umem-gbox', width: GRAPH_NODE_W, height: GRAPH_NODE_H, rx: 8 }),
+          h('text', { className: 'umem-gid', x: 10, y: 21 }, item.id),
+          h('text', { className: 'umem-gtitle', x: 10, y: 40 }, clipTitle(node.title.replace(item.id, '').trim() || node.title, 12)),
+          node.gate !== ''
+            ? h('text', { className: 'umem-ggate', x: GRAPH_NODE_W - 8, y: 21 }, '闸')
+            : null,
+        );
+      });
+      return h(
+        'div',
+        null,
+        h(
+          'div',
+          { className: 'umem-graphtool' },
+          nodes.length === 0
+            ? null
+            : [
+                h('button', { key: 'zo', className: 'umem-mini', title: '缩小', onClick: function () { applyZoom(zoom - 0.2); } }, '－'),
+                h('button', { key: 'zi', className: 'umem-mini', title: '放大', onClick: function () { applyZoom(zoom + 0.2); } }, '＋'),
+                h('button', { key: 'zf', className: 'umem-mini', title: '缩到刚好放进卡片宽度', onClick: fitZoom }, '适配'),
+              ],
+          props.onAdd
+            ? h('button', {
+                key: 'add',
+                className: 'umem-mini',
+                title: '加一步：插在选中的步骤后面；没选中就加在末尾',
+                onClick: props.onAdd,
+              }, '加一步')
+            : null,
+          h('span', { className: 'umem-graphzoom' }, nodes.length === 0 ? '还没有步骤' : Math.round(zoom * 100) + '%'),
+        ),
+        nodes.length === 0
+          ? null
+          : h(
+              'div',
+              { className: 'umem-graphwrap', ref: wrapRef },
+              h(
+                'svg',
+                {
+                  className: 'umem-graph',
+                  width: Math.round(layout.width * zoom),
+                  height: Math.round(layout.height * zoom),
+                  viewBox: '0 0 ' + layout.width + ' ' + layout.height,
+                  role: 'img',
+                  'aria-label': '工作流步骤图',
+                },
+                paths,
+                boxes,
+              ),
+            ),
+      );
+    }
+
+    // 节点正文在 markdown 里的位置：标题行 → 正文首行 → 正文末行（不含尾部空行）。
+    // 改正文时只替换这一段，`next:`/`gate:` 与空行原样留着。
+    function stepSpan(text, id) {
+      const lines = String(text || '').split(/\r?\n/);
+      let head = -1;
+      let level = 0;
+      for (let i = 0; i < lines.length; i += 1) {
+        const match = lines[i].match(/^(#{2,3})\s+(.*)$/);
+        if (!match) continue;
+        if (match[2].trim().split(/\s+/)[0] === id) {
+          head = i;
+          level = match[1].length;
+          break;
+        }
+      }
+      if (head < 0) return null;
+      let end = lines.length;
+      for (let i = head + 1; i < lines.length; i += 1) {
+        const match = lines[i].match(/^(#{1,6})\s+/);
+        if (match && match[1].length <= level) {
+          end = i;
+          break;
+        }
+      }
+      let start = head + 1;
+      while (start < end && (lines[start].trim() === '' || /^\s*(next|gate)\s*[:：]/i.test(lines[start]))) start += 1;
+      let last = end;
+      while (last > start && lines[last - 1].trim() === '') last -= 1;
+      return { head: head, start: start, last: last, end: end };
+    }
+
+    function stepMeta(text, id) {
+      const span = stepSpan(text, id);
+      if (span === null) return { next: '', gate: '' };
+      const lines = String(text || '').split(/\r?\n/);
+      let next = '';
+      let gate = '';
+      for (let i = span.head + 1; i < span.start; i += 1) {
+        const n = lines[i].match(/^\s*next\s*[:：]\s*(.*)$/i);
+        if (n) next = n[1].trim();
+        const g = lines[i].match(/^\s*gate\s*[:：]\s*(.*)$/i);
+        if (g) gate = g[1].trim();
+      }
+      return { next: next, gate: gate };
+    }
+
+    function writeStepBody(text, id, body) {
+      const span = stepSpan(text, id);
+      if (span === null) return text;
+      const lines = String(text || '').split(/\r?\n/);
+      const inserted = body === '' ? [] : body.split('\n');
+      return lines.slice(0, span.start).concat(inserted, lines.slice(span.last)).join('\n');
+    }
+
+    // 改 next / gate：两条都重写成规范形式（next 在前），空值就是删掉那一行。
+    function writeStepMeta(text, id, key, value) {
+      const span = stepSpan(text, id);
+      if (span === null) return text;
+      const current = stepMeta(text, id);
+      const lines = String(text || '').split(/\r?\n/);
+      const flat = String(value).replace(/[\r\n]+/g, ' ');
+      const nextVal = key === 'next' ? flat : current.next;
+      const gateVal = key === 'gate' ? flat : current.gate;
+      const rest = lines.slice(span.head + 1, span.start).filter(function (line) {
+        return !/^\s*(next|gate)\s*[:：]/i.test(line);
+      });
+      const fresh = [];
+      if (nextVal.trim() !== '') fresh.push('next: ' + nextVal);
+      if (gateVal.trim() !== '') fresh.push('gate: ' + gateVal);
+      return lines.slice(0, span.head + 1).concat(fresh, rest, lines.slice(span.start)).join('\n');
+    }
+
+    // 连线 = 源节点 next 里的一项。默认顺序连线在文本里没有字，动它的第一下
+    // 会把它写成显式的 next，之后就能像别的边一样改条件、换目标。
+    function edgeList(text, fromId) {
+      const nodes = stepNodes(text);
+      const node = nodes.filter(function (entry) { return entry.id === fromId; })[0];
+      if (node === undefined) return null;
+      let list = node.next.map(function (edge) { return { id: edge.id, when: edge.when }; });
+      if (list.length === 0) {
+        const at = nodes.indexOf(node);
+        if (at + 1 < nodes.length) list = [{ id: nodes[at + 1].id, when: '' }];
+      }
+      return list;
+    }
+
+    function serializeEdges(list) {
+      return list.map(function (edge) {
+        const when = String(edge.when || '').trim();
+        return when === '' ? edge.id : edge.id + '（' + when + '）';
+      }).join(' | ');
+    }
+
+    function patchEdge(text, fromId, toId, patch) {
+      const list = edgeList(text, fromId);
+      if (list === null) return text;
+      const at = list.findIndex(function (edge) { return edge.id === toId; });
+      if (at < 0) return text;
+      if (patch.remove) {
+        list.splice(at, 1);
+        // 删光了写成终点：不然「删掉」会退回默认单链，等于没删。
+        return writeStepMeta(text, fromId, 'next', list.length === 0 ? '-' : serializeEdges(list));
+      }
+      if (typeof patch.when === 'string') {
+        list[at].when = patch.when.replace(/[\r\n]+/g, ' ').trim();
+      }
+      if (typeof patch.to === 'string' && patch.to !== '' && patch.to !== toId) {
+        const dup = list.findIndex(function (edge, i) { return i !== at && edge.id === patch.to; });
+        if (dup >= 0) list.splice(dup, 1);
+        list[at].id = patch.to;
+      }
+      return writeStepMeta(text, fromId, 'next', serializeEdges(list));
+    }
+
+    // 加减步骤：图是文本的投影，所以这两个动作都只改 detail 文本。
+    // 加一步 = 插在选中那一步后面；它有显式 next 就把 next 接过来，新节插进
+    // 链条中间（选中那步改成只指向新节）；没有显式 next 就靠默认单链自然接上。
+    function freshStepId(nodes) {
+      const used = {};
+      nodes.forEach(function (node) { used[node.id] = true; });
+      let n = nodes.length + 1;
+      while (used['N' + n]) n += 1;
+      return 'N' + n;
+    }
+
+    function insertStep(text, afterId, title) {
+      const source = String(text || '');
+      const nodes = stepNodes(source);
+      const id = freshStepId(nodes);
+      const span = afterId === '' ? null : stepSpan(source, afterId);
+      const meta = span === null ? { next: '' } : stepMeta(source, afterId);
+      const lines = source.split(/\r?\n/);
+      let merged;
+      if (span === null) {
+        // 没有选中就加在末尾：前一节靠默认单链接上它。
+        const base = source.replace(/\s+$/, '');
+        merged = (base === '' ? '' : base + '\n\n') + '## ' + id + ' ' + title + '\n';
+      } else {
+        const block = [];
+        if (span.end > 0 && lines[span.end - 1].trim() !== '') block.push('');
+        block.push('## ' + id + ' ' + title);
+        if (meta.next.trim() !== '') block.push('next: ' + meta.next.trim());
+        block.push('');
+        merged = lines.slice(0, span.end).concat(block, lines.slice(span.end)).join('\n');
+        if (meta.next.trim() !== '') merged = writeStepMeta(merged, afterId, 'next', id);
+      }
+      return { text: merged, id: id };
+    }
+
+    // 加分叉 = 新建一节放到末尾，再把它接成源节点的**又一条**出边（原来的 next
+    // 不动）。和「加一步」的区别：那个把新节嵌进链里，这个让源节点分出去。
+    function appendStep(text, title) {
+      const source = String(text || '');
+      const id = freshStepId(stepNodes(source));
+      const base = source.replace(/\s+$/, '');
+      const merged = (base === '' ? '' : base + '\n\n') + '## ' + id + ' ' + title + '\n';
+      return { text: merged, id: id };
+    }
+
+    function addEdge(text, fromId, toId, when) {
+      const list = edgeList(text, fromId);
+      if (list === null) return text;
+      if (list.some(function (edge) { return edge.id === toId; })) return text;
+      list.push({ id: toId, when: String(when || '') });
+      return writeStepMeta(text, fromId, 'next', serializeEdges(list));
+    }
+
+    function branchStep(text, fromId, title) {
+      const added = appendStep(text, title === '' ? '新分支' : title);
+      return { text: addEdge(added.text, fromId, added.id, ''), id: added.id };
+    }
+
+    function removeStep(text, id) {
+      const span = stepSpan(text, id);
+      if (span === null) return text;
+      const lines = String(text || '').split(/\r?\n/);
+      let end = span.end;
+      // 连同这一节后面的空行一起拿走；前面那行分隔空行留着，两节之间不会多出空格。
+      while (end < lines.length && lines[end].trim() === '') end += 1;
+      return lines.slice(0, span.head).concat(lines.slice(end)).join('\n');
+    }
+
+    function StepEditor(props) {
+      const text = String(props.text || '');
+      const id = String(props.picked || '');
+      const span = stepSpan(text, id);
+      if (span === null) return null;
+      const node = stepNodes(text).filter(function (entry) { return entry.id === id; })[0];
+      if (node === undefined) return null;
+      const meta = stepMeta(text, id);
+      const change = function (patch) { if (props.onChange) props.onChange(patch); };
+      const targets = node.next.map(function (edge) { return edge.id; });
+      const candidates = stepNodes(text)
+        .map(function (entry) { return entry.id; })
+        .filter(function (entry) { return entry !== id && targets.indexOf(entry) < 0; });
+      const [linkTo, setLinkTo] = useState('');
+      return h(
+        'div',
+        { className: 'umem-stepedit' },
+        h(
+          'div',
+          { className: 'umem-formrow' },
+          h('span', { className: 'umem-badge' }, '步骤 ' + id),
+          h('span', { className: 'umem-sub' }, node.title),
+          meta.gate !== '' ? h('span', { className: 'umem-badge', 'data-warn': '1' }, '闸门 ' + meta.gate) : null,
+          h('button', {
+            className: 'umem-linkbtn',
+            title: '新建一节，接成这一步的又一条出边（原来的下一步保留），适合分叉',
+            onClick: function () {
+              const added = branchStep(text, id, '新分支');
+              change({ detail: added.text, picked: added.id });
+            },
+          }, '加分叉'),
+          h('button', {
+            className: 'umem-mini',
+            style: { marginLeft: 'auto' },
+            title: '删掉这一节；别的步骤指向它的连线会标红，方便你顺手改掉',
+            onClick: function () { if (props.onRemove) props.onRemove(id); },
+          }, '删这一步'),
+        ),
+        node.next.length > 1 && node.next.some(function (edge) { return String(edge.when || '').trim() === ''; })
+          ? h('div', { className: 'umem-msg', 'data-warn': '1' }, '这一步有多条出边：每条都写清条件，留空的分支模型只能猜。')
+          : null,
+        h('textarea', {
+          spellCheck: false,
+          value: node.body,
+          onChange: function (event) { change({ detail: writeStepBody(text, id, event.target.value) }); },
+        }),
+        h(
+          'div',
+          { className: 'umem-formrow' },
+          h('input', {
+            className: 'umem-input',
+            style: { flex: 1 },
+            spellCheck: false,
+            placeholder: '下一步：留空 = 按顺序走下一节；可写 P2 | P3（条件）',
+            value: meta.next,
+            onChange: function (event) { change({ detail: writeStepMeta(text, id, 'next', event.target.value) }); },
+          }),
+          h('input', {
+            className: 'umem-input',
+            style: { width: '88px', flex: 'none' },
+            spellCheck: false,
+            placeholder: 'gate',
+            title: '填 user = 走到这一步必须等用户明确许可',
+            value: meta.gate,
+            onChange: function (event) { change({ detail: writeStepMeta(text, id, 'gate', event.target.value) }); },
+          }),
+        ),
+        candidates.length === 0
+          ? null
+          : h(
+              'div',
+              { className: 'umem-formrow' },
+              h('span', { className: 'umem-sub' }, '再连一条到'),
+              h('select', {
+                className: 'umem-input',
+                style: { width: '108px', flex: 'none' },
+                value: linkTo,
+                title: '选一个已有步骤，把它加成这一步的另一条出边',
+                onChange: function (event) { setLinkTo(event.target.value); },
+              },
+                h('option', { key: 'none', value: '' }, '选一个'),
+                candidates.map(function (entry) { return h('option', { key: entry, value: entry }, entry); }),
+              ),
+              h('button', {
+                className: 'umem-linkbtn',
+                disabled: linkTo === '',
+                onClick: function () {
+                  if (linkTo === '') return;
+                  change({ detail: addEdge(text, id, linkTo, '') });
+                  setLinkTo('');
+                },
+              }, '连过去'),
+            ),
+      );
+    }
+
+    // 点中一条连线就能在这里改：条件、终点，或者整条删掉。
+    function EdgeEditor(props) {
+      const text = String(props.text || '');
+      const edge = props.edge || null;
+      if (edge === null) return null;
+      const from = String(edge.from || '');
+      const to = String(edge.to || '');
+      const list = edgeList(text, from);
+      if (list === null) return null;
+      const item = list.filter(function (entry) { return entry.id === to; })[0];
+      if (item === undefined) return null;
+      const nodes = stepNodes(text);
+      const change = function (patch) { if (props.onChange) props.onChange(patch); };
+      const options = nodes.map(function (node) { return node.id; }).filter(function (id) { return id !== from; });
+      return h(
+        'div',
+        { className: 'umem-stepedit' },
+        h(
+          'div',
+          { className: 'umem-formrow' },
+          h('span', { className: 'umem-badge' }, '连线 ' + from + ' → ' + to),
+          h('span', { className: 'umem-sub' }, item.when === '' ? '这条还没写条件' : '条件：' + item.when),
+          h('button', {
+            className: 'umem-mini',
+            'data-danger': '1',
+            style: { marginLeft: 'auto' },
+            title: '删掉这条连线；删到一条不剩时这一步写成终点 -',
+            onClick: function () { change({ detail: patchEdge(text, from, to, { remove: true }), edge: null }); },
+          }, '删掉这条'),
+        ),
+        h(
+          'div',
+          { className: 'umem-formrow' },
+          h('input', {
+            className: 'umem-input',
+            style: { flex: 1 },
+            spellCheck: false,
+            placeholder: '条件：写给模型看的话，宿主不求值（例如 五项全绿）',
+            value: item.when,
+            onChange: function (event) {
+              change({ detail: patchEdge(text, from, to, { when: event.target.value }) });
+            },
+          }),
+          h('select', {
+            className: 'umem-input',
+            style: { width: '104px', flex: 'none' },
+            title: '换这条线的终点',
+            value: to,
+            onChange: function (event) {
+              const next = event.target.value;
+              change({ detail: patchEdge(text, from, to, { to: next }), edge: { from: from, to: next } });
+            },
+          }, options.map(function (id) { return h('option', { key: id, value: id }, id); })),
+        ),
+      );
+    }
+
     // One chip, one kind. Reads the session's pick and the current default on
     // mount (and after every choice), writes through `sessionMode`, and never
     // blocks the composer: a failed load leaves a quiet "工作流" button behind.
+    // 会话输入框旁的第三个 chip：这条工作流现在走到第几步。数据来自宿主内存里
+    // workflow_read 的落点（只记最后一次），所以跳步、回边、临时换分支都只是覆盖，
+    // 不会和「计划」打架——这里根本没有计划。层数按详情文本现算，不落盘。
+    function StepChip(props) {
+      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
+      const [status, setStatus] = useState(null);
+      const [layer, setLayer] = useState(0);
+
+      useEffect(() => {
+        if (sessionId === '') return undefined;
+        let alive = true;
+        const tick = async () => {
+          try {
+            const result = await call('workflowStatus', { sessionId: sessionId });
+            if (alive && result?.ok) setStatus(result.status ?? null);
+          } catch (error) {
+            /* the chip is optional: no status means nothing to show */
+          }
+        };
+        void tick();
+        const timer = setInterval(tick, 5000);
+        return () => {
+          alive = false;
+          clearInterval(timer);
+        };
+      }, [sessionId]);
+
+      const workflowId = status?.workflowId || '';
+      const stepId = status?.stepId || '';
+
+      useEffect(() => {
+        if (workflowId === '' || stepId === '') return undefined;
+        let alive = true;
+        call('modeDetail', { id: workflowId })
+          .then((result) => {
+            if (!alive || !result?.ok) return;
+            const placed = stepLayout(stepNodes(result.text || '')).nodes;
+            const found = placed.find((node) => node.id === stepId);
+            setLayer(found ? found.layer + 1 : 0);
+          })
+          .catch(() => {
+            /* keep the last known layer */
+          });
+        return () => {
+          alive = false;
+        };
+      }, [workflowId, stepId]);
+
+      if (status === null || stepId === '') return null;
+      const done = Array.isArray(status.done) ? status.done : [];
+      const flowName = typeof status.workflowName === 'string' ? status.workflowName : '';
+      const shown = layer > 0 ? `第${layer}层 ${stepId}` : stepId;
+      const title = [
+        flowName !== '' ? `工作流：${flowName}` : '工作流',
+        `当前：${stepId}`,
+        done.length > 0 ? `已完成：${done.join('、')}` : '已完成：还没走到第二步',
+      ].join('\n');
+      return h(
+        'span',
+        { className: 'umem-chip', 'data-on': '1', title: title },
+        h('span', { className: 'umem-chip-dot' }),
+        h('span', { className: 'umem-chip-kind' }, '步骤'),
+        h('span', { className: 'umem-chip-name' }, shown),
+      );
+    }
+
     function ModeChip(props) {
       const sessionId = typeof props.sessionId === 'string' ? props.sessionId : '';
       const kind = props.kind === 'goal' ? 'goal' : 'workflow';
@@ -370,6 +1290,13 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = useState(false);
       const [data, setData] = useState(null);
       const [busy, setBusy] = useState(false);
+      // 这个 chip 自己的显隐存在面板偏好里；面板设置里改完会派发事件，这里跟着重读。
+      const [ui, setUiState] = useState(readUi());
+      useEffect(() => {
+        const sync = () => setUiState(readUi());
+        window.addEventListener('umem-ui-changed', sync);
+        return () => window.removeEventListener('umem-ui-changed', sync);
+      }, []);
 
       const load = useCallback(async () => {
         if (sessionId === '') return;
@@ -387,6 +1314,12 @@ window.__ModuleLoader__.load({
 
       const choose = async (id) => {
         setOpen(false);
+        if (id === HIDE_CHIP) {
+          const next = readUi();
+          if (next.chips.indexOf(kind) < 0) next.chips.push(kind);
+          writeUi(next);
+          return;
+        }
         if (sessionId === '' || busy) return;
         setBusy(true);
         try {
@@ -398,6 +1331,8 @@ window.__ModuleLoader__.load({
           setBusy(false);
         }
       };
+
+      if (ui.chips.indexOf(kind) >= 0) return null;
 
       const selected = data?.selected ?? {};
       const currentName = kind === 'goal' ? selected.goalName ?? '' : selected.workflowName ?? '';
@@ -417,6 +1352,7 @@ window.__ModuleLoader__.load({
       for (const item of kind === 'goal' ? data?.goals ?? [] : data?.workflows ?? []) {
         items.push({ id: item.id, label: item.name });
       }
+      items.push({ id: HIDE_CHIP, label: '隐藏这个按钮（面板设置里可以再打开）' });
 
       const anchor = h(
         'button',
@@ -468,6 +1404,735 @@ window.__ModuleLoader__.load({
       });
     }
 
+    // ---- 记忆海（只读展示） -------------------------------------------------
+    // 把五个记忆文件 + 临时记忆摊成一片能旋转、能缩放的星海。它只读 `docs`
+    // 与 tempLoad 的结果：不写记忆文件、不参与注入、也不给模型看。数据全在
+    // 客户端算，宿主端一个字节都不用改。参考 asdfd3/3d-memory-sea 的观感
+    // （MIT），但这里是 Canvas 2D 手写投影，没有第三方依赖。
+    const SEA_FILES = [
+      { file: 'rules-must.md', label: '必须遵守', color: '#6fa8ff' },
+      { file: 'agent.md', label: '行为设定', color: '#ff9ecb' },
+      { file: 'profile.md', label: '用户画像', color: '#6fe3d2' },
+      { file: 'rules-should.md', label: '可选遵守', color: '#ffc46b' },
+      { file: 'log.md', label: '变更日志', color: '#b79cff' },
+    ];
+    const SEA_TEMP = { file: '__temp__', label: '临时记忆', color: '#ffe08a' };
+    // 工作流与短期目标也摊进来：一个步骤一颗点，点开能看到那一步的正文。
+    // 颜色压得比记忆暗一档，免得整片海五颜六色。
+    const SEA_WORKFLOW = { file: '__workflow__', label: '工作流', color: '#7fb3c8' };
+    const SEA_GOAL = { file: '__goal__', label: '目标', color: '#a99bd0' };
+    const SEA_MAX_POINTS = 1500;
+    const SEA_MAX_EDGES = 2400;
+
+    function seaHash(text) {
+      let x = 2166136261;
+      for (let i = 0; i < text.length; i++) {
+        x ^= text.charCodeAt(i);
+        x = Math.imul(x, 16777619);
+      }
+      return (x >>> 0) / 4294967296;
+    }
+
+    // 中文按 bigram 切、英文按整词（≥3 字母）切。这样「五项全绿」与「全绿」
+    // 能连上；「今天」「可以」这类哪个文件都有的词，会因为出现次数超过
+    // seaEdges 里的 40 次上限而被排除，不会把整片海连成一团。
+    function seaTokens(text) {
+      const out = new Set();
+      const parts = String(text || '').toLowerCase().split(/[^0-9a-z\u4e00-\u9fff]+/);
+      for (const part of parts) {
+        if (!part) continue;
+        if (/^[0-9a-z]+$/.test(part)) {
+          if (part.length >= 3) out.add(part);
+          continue;
+        }
+        if (part.length === 1) out.add(part);
+        for (let i = 0; i + 1 < part.length; i++) out.add(part.slice(i, i + 2));
+      }
+      return out;
+    }
+
+    function seaText(raw) {
+      return String(raw == null ? '' : raw).replace(/^\s*[-*+]\s+/, '').trim();
+    }
+
+    // 详情文件里的 `## 步骤号 标题` 一节 = 工作流的一颗点。`next:` 不是正文，
+    // 而是「下一步去哪」——留着，星海用它把同一条工作流的点串成链。
+    // 没写 `next:` 的步骤按面板里的默认单链接下一节。
+    function seaSteps(text) {
+      const steps = [];
+      let current = null;
+      String(text || '')
+        .split(/\r?\n/)
+        .forEach(function (line) {
+          const head = /^##\s+(\S+)\s*(.*)$/.exec(line);
+          if (head) {
+            if (current) steps.push(current);
+            current = { id: head[1], title: head[2].trim(), body: [], next: null };
+            return;
+          }
+          if (!current) return;
+          const trimmed = line.trim();
+          const link = /^next\s*[:：]\s*(.*)$/i.exec(trimmed);
+          if (link) {
+            current.next = stepTargets(link[1])
+              .map(function (target) {
+                return target.id;
+              })
+              .filter(function (id) {
+                return id !== '' && GRAPH_END.indexOf(id) < 0;
+              });
+            return;
+          }
+          if (trimmed === '' || /^gate\s*[:：]/i.test(trimmed)) return;
+          current.body.push(trimmed);
+        });
+      if (current) steps.push(current);
+      steps.forEach(function (step, index) {
+        if (step.next === null) step.next = steps[index + 1] ? [steps[index + 1].id] : [];
+      });
+      return steps;
+    }
+
+    function buildSeaPoints(docs, temps, flows, goals) {
+      const points = [];
+      const centers = SEA_FILES.map(function (meta, index) {
+        const angle = (index / SEA_FILES.length) * Math.PI * 2 + 0.4;
+        return { x: Math.cos(angle) * 300, y: Math.sin(index * 1.7) * 90, z: Math.sin(angle) * 300 };
+      });
+      const add = function (meta, center, id, raw, where, kind, chain) {
+        const text = seaText(raw);
+        if (text === '') return;
+        const h1 = seaHash(id + ':x');
+        const h2 = seaHash(id + ':y');
+        const h3 = seaHash(id + ':z');
+        const u = h1 * 2 - 1;
+        const phi = h2 * Math.PI * 2;
+        const radius = Math.cbrt(h3) * 105;
+        const ring = Math.sqrt(Math.max(0, 1 - u * u));
+        points.push({
+          id: id,
+          text: text,
+          tokens: seaTokens(text),
+          color: meta.color,
+          label: meta.label,
+          where: where,
+          kind: kind || 'memory',
+          chain: Array.isArray(chain) ? chain : [],
+          weight: Math.max(0.5, Math.min(1.6, 0.4 + text.length / 220)),
+          x: center.x + Math.cos(phi) * ring * radius,
+          y: center.y + u * radius,
+          z: center.z + Math.sin(phi) * ring * radius,
+        });
+      };
+      SEA_FILES.forEach(function (meta, index) {
+        const doc = docs && docs[meta.file];
+        if (!doc) return;
+        const where = doc.title || meta.label;
+        let k = 0;
+        (doc.preamble || []).forEach(function (entry) {
+          add(meta, centers[index], meta.file + '#p' + k, entry && entry.text, where);
+          k += 1;
+        });
+        (doc.groups || []).forEach(function (group, gi) {
+          const name = group && typeof group.name === 'string' && group.name ? group.name : '';
+          (group.entries || []).forEach(function (entry) {
+            add(meta, centers[index], meta.file + '#' + gi + '#' + k, entry && entry.text, name || where);
+            k += 1;
+          });
+        });
+      });
+      // 临时记忆是「此刻的活跃工作集」，单独一小团放在中间偏上，不混进长期记忆。
+      const tempCenter = { x: 0, y: 190, z: 0 };
+      (temps || []).forEach(function (item, k) {
+        add(SEA_TEMP, tempCenter, 'tmp#' + (item.id || k), (item.title || '') + '\n' + (item.body || ''), '临时记忆', 'temp');
+      });
+      // 工作流：每条工作流一个簇心，摆在上半圈；每个步骤是簇内一颗点。
+      // 还没拆出详情（没有 file）的工作流，就把整段正文当成一颗点。
+      const flowList = Array.isArray(flows) ? flows : [];
+      flowList.forEach(function (flow, fi) {
+        if (!flow) return;
+        const angle = (fi / Math.max(1, flowList.length)) * Math.PI * 2 + 0.9;
+        const center = { x: Math.cos(angle) * 340, y: -170 + Math.sin(fi * 1.3) * 40, z: Math.sin(angle) * 340 };
+        const steps = Array.isArray(flow.steps) ? flow.steps : [];
+        if (steps.length === 0) {
+          add(SEA_WORKFLOW, center, 'wf#' + fi, String(flow.name || '') + '\n' + String(flow.body || ''), flow.name || '工作流', 'flow');
+          return;
+        }
+        // 步骤 id 先建索引，下一步的 `next:` 才能翻成同一条工作流里的点 id。
+        const byId = {};
+        steps.forEach(function (step, si) {
+          byId[step.id] = si;
+        });
+        steps.forEach(function (step, si) {
+          const chain = [];
+          (step.next || []).forEach(function (targetId) {
+            const ti = byId[targetId];
+            if (ti !== undefined && ti !== si) chain.push('wf#' + fi + '#' + ti);
+          });
+          add(
+            SEA_WORKFLOW,
+            center,
+            'wf#' + fi + '#' + si,
+            String(step.id || '') + ' ' + String(step.title || '') + '\n' + (step.body || []).join('\n'),
+            flow.name || '工作流',
+            'flow',
+            chain,
+          );
+        });
+      });
+      // 短期目标贴在下方一小团：它们是「接下来要做的」，和记忆分开摆。
+      const goalCenter = { x: 0, y: 245, z: 0 };
+      (Array.isArray(goals) ? goals : []).forEach(function (goal, gi) {
+        if (!goal) return;
+        add(SEA_GOAL, goalCenter, 'goal#' + gi, String(goal.name || '') + (goal.body ? '\n' + goal.body : ''), '短期目标', 'goal');
+      });
+      if (points.length > SEA_MAX_POINTS) points.length = SEA_MAX_POINTS;
+      return points;
+    }
+
+    // 两个点共享的关键词越多越强，再用各自的词数归一化，避免长条目天然占优。
+    // 每条边两个端点各计一次配额（5 条），海面不会出现一个巨大的辐射中心。
+    function seaEdges(points) {
+      const byToken = new Map();
+      points.forEach(function (point, index) {
+        point.tokens.forEach(function (token) {
+          let list = byToken.get(token);
+          if (!list) {
+            list = [];
+            byToken.set(token, list);
+          }
+          list.push(index);
+        });
+      });
+      const shared = new Map();
+      byToken.forEach(function (list) {
+        if (list.length < 2 || list.length > 40) return;
+        for (let a = 0; a < list.length; a++) {
+          for (let b = a + 1; b < list.length; b++) {
+            const i = list[a];
+            const j = list[b];
+            const key = i < j ? i + ':' + j : j + ':' + i;
+            shared.set(key, (shared.get(key) || 0) + 1);
+          }
+        }
+      });
+      const edges = [];
+      shared.forEach(function (count, key) {
+        const parts = key.split(':');
+        const i = Number(parts[0]);
+        const j = Number(parts[1]);
+        // 工作流 / 短期目标是结构化的东西：只连自己链条上的下一步，
+        // 不再按关键词跟别的记忆连——否则「上一步」和「另一条记忆」会混成一片。
+        if (points[i].kind === 'flow' || points[i].kind === 'goal' || points[j].kind === 'flow' || points[j].kind === 'goal') return;
+        const size = Math.sqrt(points[i].tokens.size * points[j].tokens.size);
+        const score = size > 0 ? count / size : 0;
+        // 0.15 是参考项目的默认值：53 条真实记忆大约连出 17 条线，
+        // 再高会显得零零散散，再低就会把「同一个文件」本身当成关系。
+        if (score >= 0.15) edges.push({ i: i, j: j, score: score });
+      });
+      edges.sort(function (a, b) {
+        return b.score - a.score;
+      });
+      const used = [];
+      const kept = [];
+      for (const edge of edges) {
+        if ((used[edge.i] || 0) >= 5 || (used[edge.j] || 0) >= 5) continue;
+        used[edge.i] = (used[edge.i] || 0) + 1;
+        used[edge.j] = (used[edge.j] || 0) + 1;
+        kept.push(edge);
+        if (kept.length >= SEA_MAX_EDGES) break;
+      }
+      // 结构边：同一条工作流里「当前步骤 → 下一步」。它不是联想，是顺序，
+      // 所以单独一种 kind，画的时候比关键词线更清楚、还带箭头。
+      const indexById = new Map();
+      points.forEach(function (point, index) {
+        indexById.set(point.id, index);
+      });
+      points.forEach(function (point, index) {
+        (point.chain || []).forEach(function (targetId) {
+          const to = indexById.get(targetId);
+          if (to === undefined || to === index) return;
+          kept.push({ i: index, j: to, score: 1, kind: 'flow' });
+        });
+      });
+      return kept;
+    }
+
+    function MemorySea(props) {
+      const docs = props.docs || {};
+      const flows = Array.isArray(props.workflows) ? props.workflows : [];
+      const goals = Array.isArray(props.goals) ? props.goals : [];
+      const [temps, setTemps] = useState([]);
+      const [stepsByFlow, setStepsByFlow] = useState({});
+      const [selected, setSelected] = useState('');
+      const [hidden, setHidden] = useState({});
+      const [noCanvas, setNoCanvas] = useState(false);
+      const wrapRef = useRef(null);
+      const canvasRef = useRef(null);
+      const rotRef = useRef({ yaw: 0.55, pitch: -0.22 });
+      const zoomRef = useRef(1);
+      // 画布平移：滚轮以鼠标位置为中心缩放时要靠它补偿，右键拖动也直接改它。
+      const panRef = useRef({ x: 0, y: 0 });
+      const dragRef = useRef(null);
+      const screenRef = useRef([]);
+      const deadRef = useRef(false);
+      // 「工作流 / 目标」的显隐由面板设置决定（整个面板共用），图例点它们时
+      // 写回设置而不是本地状态；其余五片记忆的显隐只在这个浮层里有效。
+      const hiddenLabels = Array.isArray(props.hiddenLabels) ? props.hiddenLabels : [];
+      const hiddenRef = useRef(null);
+      hiddenRef.current = { local: hidden, labels: hiddenLabels };
+      const isHiddenLabel = function (label) {
+        return hidden[label] === true || hiddenLabels.indexOf(label) >= 0;
+      };
+
+      const points = useMemo(function () {
+        const withSteps = flows.map(function (flow) {
+          if (!flow) return flow;
+          const steps = stepsByFlow[flow.id];
+          return steps ? Object.assign({}, flow, { steps: steps }) : flow;
+        });
+        return buildSeaPoints(docs, temps, withSteps, goals);
+      }, [docs, temps, flows, stepsByFlow, goals]);
+      const edges = useMemo(function () {
+        return seaEdges(points);
+      }, [points]);
+
+      useEffect(function () {
+        let alive = true;
+        call('tempLoad')
+          .then(function (data) {
+            if (!alive || !data || data.ok !== true) return;
+            const items = (data.items || []).filter(function (item) {
+              return item && item.status === 'open';
+            });
+            setTemps(items);
+          })
+          .catch(function () {
+            // 没有临时记忆（或宿主旧版没有这个接口）不影响看长期记忆。
+          });
+        return function () {
+          alive = false;
+        };
+      }, []);
+
+      // 有详情文件的工作流，按需把步骤正文读回来；读不到就退回「整条工作流一颗点」。
+      useEffect(function () {
+        let alive = true;
+        const pending = flows.filter(function (flow) {
+          return flow && flow.file;
+        });
+        if (pending.length === 0) {
+          setStepsByFlow({});
+          return function () {
+            alive = false;
+          };
+        }
+        Promise.all(
+          pending.map(function (flow) {
+            return call('modeDetail', { id: flow.id })
+              .then(function (data) {
+                return [flow.id, data && data.ok === true ? seaSteps(data.text) : []];
+              })
+              .catch(function () {
+                return [flow.id, []];
+              });
+          }),
+        ).then(function (pairs) {
+          if (!alive) return;
+          const next = {};
+          pairs.forEach(function (pair) {
+            next[pair[0]] = pair[1];
+          });
+          setStepsByFlow(next);
+        });
+        return function () {
+          alive = false;
+        };
+      }, [flows]);
+
+      const draw = useCallback(function () {
+        const canvas = canvasRef.current;
+        if (!canvas || deadRef.current) return;
+        let ctx = null;
+        try {
+          ctx = canvas.getContext('2d');
+        } catch (error) {
+          ctx = null;
+        }
+        if (!ctx) {
+          deadRef.current = true;
+          setNoCanvas(true);
+          return;
+        }
+        const dpr = window.devicePixelRatio || 1;
+        const width = canvas.clientWidth || 1;
+        const height = canvas.clientHeight || 1;
+        const pixelWidth = Math.max(1, Math.round(width * dpr));
+        const pixelHeight = Math.max(1, Math.round(height * dpr));
+        if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+          canvas.width = pixelWidth;
+          canvas.height = pixelHeight;
+        }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const glow = ctx.createRadialGradient(width * 0.5, height * 0.45, 40, width * 0.5, height * 0.45, Math.max(width, height) * 0.75);
+        glow.addColorStop(0, '#0a0f1e');
+        glow.addColorStop(1, '#05060b');
+        ctx.fillStyle = glow;
+        ctx.fillRect(0, 0, width, height);
+
+        const rot = rotRef.current;
+        const zoom = zoomRef.current;
+        const pan = panRef.current;
+        const cosYaw = Math.cos(rot.yaw);
+        const sinYaw = Math.sin(rot.yaw);
+        const cosPitch = Math.cos(rot.pitch);
+        const sinPitch = Math.sin(rot.pitch);
+        const focal = 1000;
+        const centerX = width / 2;
+        const centerY = height / 2;
+        const hiddenNow = hiddenRef.current || { local: {}, labels: [] };
+        const visible = [];
+        for (const point of points) {
+          if (hiddenNow.local[point.label]) continue;
+          if (hiddenNow.labels.indexOf(point.label) >= 0) continue;
+          const x1 = point.x * cosYaw + point.z * sinYaw;
+          const z1 = -point.x * sinYaw + point.z * cosYaw;
+          const y1 = point.y * cosPitch - z1 * sinPitch;
+          const z2 = point.y * sinPitch + z1 * cosPitch;
+          const scale = focal / Math.max(120, focal + z2);
+          visible.push({
+            point: point,
+            x: centerX + pan.x + x1 * scale * zoom,
+            y: centerY + pan.y + y1 * scale * zoom,
+            scale: scale,
+            z: z2,
+          });
+        }
+        visible.sort(function (a, b) {
+          return b.z - a.z;
+        });
+        const position = new Map();
+        visible.forEach(function (item) {
+          position.set(item.point.id, item);
+        });
+        screenRef.current = visible.map(function (item) {
+          return { id: item.point.id, x: item.x, y: item.y };
+        });
+
+        // 缩得太小时不画���点：同一类的星先聚成一颗，旁边写分类名和数量。
+        // 这样退远看是「几片记忆」，凑近才是一颗颗条目。
+        const lod = zoom < 0.8 ? 'cluster' : zoom < 1.15 ? 'dot' : 'label';
+        if (lod === 'cluster') {
+          const groups = new Map();
+          for (const item of visible) {
+            const key = item.point.label;
+            let group = groups.get(key);
+            if (!group) {
+              group = { label: key, color: item.point.color, x: 0, y: 0, n: 0 };
+              groups.set(key, group);
+            }
+            group.x += item.x;
+            group.y += item.y;
+            group.n += 1;
+          }
+          groups.forEach(function (group) {
+            const x = group.x / group.n;
+            const y = group.y / group.n;
+            ctx.globalAlpha = 0.85;
+            ctx.beginPath();
+            ctx.arc(x, y, 7.5, 0, Math.PI * 2);
+            ctx.fillStyle = group.color;
+            ctx.fill();
+            ctx.globalAlpha = 1;
+            ctx.font = '12px ui-sans-serif, system-ui, sans-serif';
+            ctx.fillStyle = 'rgba(232,238,255,0.8)';
+            ctx.textAlign = 'center';
+            ctx.fillText(group.label + ' ' + group.n, x, y - 14);
+            ctx.textAlign = 'left';
+          });
+          screenRef.current = [];
+          return;
+        }
+
+        for (const edge of edges) {
+          const from = position.get(points[edge.i].id);
+          const to = position.get(points[edge.j].id);
+          if (!from || !to) continue;
+          const active = points[edge.i].id === selected || points[edge.j].id === selected;
+          if (edge.kind === 'flow') {
+            // 「下一步」是顺序，不是联想：实一点的线 + 箭头，让人一眼看出链条走向。
+            ctx.strokeStyle = active ? 'rgba(160,225,255,0.95)' : 'rgba(126,196,228,0.42)';
+            ctx.lineWidth = 1.2;
+          } else {
+            // 关键词线只做“隐约的连接提示”，不抢星点的注意力。
+            ctx.strokeStyle = active ? 'rgba(159,193,255,0.5)' : 'rgba(120,150,220,' + (0.02 + edge.score * 0.1).toFixed(3) + ')';
+            ctx.lineWidth = 1;
+          }
+          ctx.beginPath();
+          ctx.moveTo(from.x, from.y);
+          ctx.lineTo(to.x, to.y);
+          ctx.stroke();
+          if (edge.kind === 'flow') {
+            const angle = Math.atan2(to.y - from.y, to.x - from.x);
+            const tip = 4.5;
+            ctx.beginPath();
+            ctx.moveTo(to.x, to.y);
+            ctx.lineTo(to.x - Math.cos(angle - 0.42) * tip, to.y - Math.sin(angle - 0.42) * tip);
+            ctx.moveTo(to.x, to.y);
+            ctx.lineTo(to.x - Math.cos(angle + 0.42) * tip, to.y - Math.sin(angle + 0.42) * tip);
+            ctx.stroke();
+          }
+        }
+        ctx.lineWidth = 1;
+
+        for (const item of visible) {
+          const point = item.point;
+          // 统一的小点：大小不再随文本长度放大，只随深度轻微变化。
+          const radius = Math.max(0.7, 1.9 * item.scale * Math.sqrt(zoom));
+          const picked = point.id === selected;
+          ctx.globalAlpha = picked ? 0.16 : 0.05;
+          ctx.beginPath();
+          ctx.arc(item.x, item.y, radius * (picked ? 4.6 : 2.2), 0, Math.PI * 2);
+          ctx.fillStyle = point.color;
+          ctx.fill();
+          ctx.globalAlpha = Math.min(0.9, 0.4 + item.scale * 0.4);
+          ctx.beginPath();
+          ctx.arc(item.x, item.y, radius, 0, Math.PI * 2);
+          ctx.fillStyle = point.color;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+          if (picked) {
+            ctx.beginPath();
+            ctx.arc(item.x, item.y, radius + 4, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(232,238,255,0.85)';
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+            ctx.lineWidth = 1;
+          }
+          // 放到足够大才写字：字数是缩放的函数，越近看得越多，最多到 48 字。
+          if (lod === 'label') {
+            const full = String(point.text || '').split('\n')[0];
+            const max = Math.max(4, Math.min(48, Math.round(4 + (zoom - 1.15) * 10)));
+            const label = full.length > max ? full.slice(0, max) + '…' : full;
+            if (label !== '') {
+              ctx.font = '11px ui-sans-serif, system-ui, sans-serif';
+              ctx.fillStyle = 'rgba(220,228,248,0.72)';
+              ctx.fillText(label, item.x + radius + 6, item.y + 3.5);
+            }
+          }
+        }
+      }, [points, edges, selected, hidden, hiddenLabels]);
+
+      const drawRef = useRef(draw);
+      drawRef.current = draw;
+
+      useEffect(function () {
+        const canvas = canvasRef.current;
+        if (!canvas) return undefined;
+        const onDown = function (event) {
+          // 左键拖动 = 旋转；右键/中键拖动 = 平移，把人想看的区域挪到中间。
+          dragRef.current = {
+            x: event.clientX,
+            y: event.clientY,
+            moved: 0,
+            mode: event.button === 1 || event.button === 2 ? 'pan' : 'rotate',
+          };
+          if (typeof canvas.setPointerCapture === 'function') {
+            try {
+              canvas.setPointerCapture(event.pointerId);
+            } catch (error) {
+              /* 有些宿主不支持指针捕获，拖拽仍能用 */
+            }
+          }
+          if (wrapRef.current) wrapRef.current.dataset.dragging = '1';
+        };
+        const onMove = function (event) {
+          const drag = dragRef.current;
+          if (!drag) return;
+          const dx = event.clientX - drag.x;
+          const dy = event.clientY - drag.y;
+          drag.moved += Math.abs(dx) + Math.abs(dy);
+          drag.x = event.clientX;
+          drag.y = event.clientY;
+          if (drag.mode === 'pan') {
+            panRef.current.x += dx;
+            panRef.current.y += dy;
+          } else {
+            // 水平方向是「抓住星空拖」：往左拖，画面跟着往左走；上下方向保持不变。
+            rotRef.current.yaw -= dx * 0.008;
+            rotRef.current.pitch = Math.max(-1.25, Math.min(1.25, rotRef.current.pitch + dy * 0.006));
+          }
+          drawRef.current();
+        };
+        const onUp = function (event) {
+          const drag = dragRef.current;
+          dragRef.current = null;
+          if (wrapRef.current) wrapRef.current.dataset.dragging = '0';
+          // 平移不是点击，不参与选星。
+          if (!drag || drag.mode === 'pan' || drag.moved > 6) return;
+          // 点中最近的星（15px 内）；点在空处就取消选择。
+          let best = '';
+          let bestDistance = 15 * 15;
+          const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+          for (const item of screenRef.current) {
+            const dx = item.x + rect.left - event.clientX;
+            const dy = item.y + rect.top - event.clientY;
+            const distance = dx * dx + dy * dy;
+            if (distance < bestDistance) {
+              bestDistance = distance;
+              best = item.id;
+            }
+          }
+          setSelected(best);
+        };
+        const onWheel = function (event) {
+          event.preventDefault();
+          const before = zoomRef.current;
+          const after = Math.max(0.45, Math.min(4, before * Math.exp(-event.deltaY * 0.0012)));
+          if (after === before) return;
+          // 以鼠标所指的位置为缩放中心：先算出光标相对画布中心的位置，
+          // 再把平移量补回去，缩放前后光标下那个点保持不动。
+          const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+          const width = canvas.clientWidth || 1;
+          const height = canvas.clientHeight || 1;
+          const mx = event.clientX - rect.left - width / 2;
+          const my = event.clientY - rect.top - height / 2;
+          const k = after / before;
+          panRef.current.x = k * panRef.current.x + (1 - k) * mx;
+          panRef.current.y = k * panRef.current.y + (1 - k) * my;
+          zoomRef.current = after;
+          drawRef.current();
+        };
+        const onMenu = function (event) {
+          event.preventDefault();
+        };
+        canvas.addEventListener('pointerdown', onDown);
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        canvas.addEventListener('wheel', onWheel, { passive: false });
+        canvas.addEventListener('contextmenu', onMenu);
+        return function () {
+          canvas.removeEventListener('pointerdown', onDown);
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          canvas.removeEventListener('wheel', onWheel);
+          canvas.removeEventListener('contextmenu', onMenu);
+        };
+      }, []);
+
+      useEffect(function () {
+        const onKey = function (event) {
+          if (event.key === 'Escape') props.onClose();
+        };
+        window.addEventListener('keydown', onKey);
+        return function () {
+          window.removeEventListener('keydown', onKey);
+        };
+      }, [props.onClose]);
+
+      useEffect(function () {
+        const resize = function () {
+          drawRef.current();
+        };
+        drawRef.current();
+        window.addEventListener('resize', resize);
+        return function () {
+          window.removeEventListener('resize', resize);
+        };
+      }, []);
+
+      // 不自动旋转：图是静止的，点才容易选中。数据、选中或显隐变化时才重画。
+      useEffect(function () {
+        drawRef.current();
+      }, [points, edges, selected, hidden, hiddenLabels]);
+
+      const selectedPoint = points.find(function (point) {
+        return point.id === selected;
+      }) || null;
+      const counts = {};
+      points.forEach(function (point) {
+        counts[point.label] = (counts[point.label] || 0) + 1;
+      });
+      const legend = SEA_FILES.concat(temps.length ? [SEA_TEMP] : [])
+        .concat(flows.length ? [SEA_WORKFLOW] : [])
+        .concat(goals.length ? [SEA_GOAL] : []);
+
+      return h(
+        'div',
+        {
+          className: 'umem-sea',
+          ref: wrapRef,
+          'data-points': String(points.length),
+          'data-edges': String(edges.length),
+          'data-flow-edges': String(edges.filter(function (edge) { return edge.kind === 'flow'; }).length),
+        },
+        h('canvas', { ref: canvasRef }),
+        h(
+          'div',
+          { className: 'umem-seatop' },
+          h('h2', null, '记忆海'),
+          h('div', { className: 'umem-seasub' }, '所有记忆都在这里。只给你看：不进上下文，也不改动任何文件。'),
+          h(
+            'div',
+            { className: 'umem-seastats' },
+            h('span', null, h('b', null, String(points.length)), ' 颗星'),
+            h('span', null, h('b', null, String(edges.length)), ' 条连线'),
+            h('span', null, h('b', null, String(legend.length)), ' 片记忆'),
+          ),
+        ),
+        h('button', { className: 'umem-seaclose', onClick: props.onClose }, '关闭'),
+        h(
+          'div',
+          { className: 'umem-sealegend' },
+          legend.map(function (meta) {
+            // 「工作流 / 目标」的开关存在面板设置里（关掉后重开面板仍是关的）；
+            // 其余五片只是这一场看图时的临时显隐。
+            const managed = meta.file === SEA_WORKFLOW.file || meta.file === SEA_GOAL.file;
+            const off = isHiddenLabel(meta.label);
+            return h(
+              'button',
+              {
+                key: 'sea-' + meta.file,
+                className: 'umem-seachip',
+                'data-on': off ? '0' : '1',
+                onClick: function () {
+                  if (managed && typeof props.onToggleLabel === 'function') {
+                    props.onToggleLabel(meta.label, off);
+                    return;
+                  }
+                  setHidden(function (prev) {
+                    const next = Object.assign({}, prev);
+                    if (next[meta.label]) delete next[meta.label];
+                    else next[meta.label] = true;
+                    return next;
+                  });
+                },
+              },
+              h('span', { className: 'umem-seadot', style: { background: meta.color } }),
+              meta.label,
+              h('span', { className: 'umem-seacount' }, String(counts[meta.label] || 0)),
+            );
+          }),
+        ),
+        selectedPoint
+          ? h(
+              'div',
+              { className: 'umem-seacard' },
+              h('div', { className: 'umem-seakind' }, selectedPoint.label),
+              h('div', { className: 'umem-seatext' }, selectedPoint.text),
+              h(
+                'div',
+                { className: 'umem-seameta' },
+                h('span', null, '所在：' + (selectedPoint.where || '—')),
+                h('span', null, selectedPoint.tokens.size + ' 个关键词'),
+              ),
+            )
+          : null,
+        noCanvas ? h('div', { className: 'umem-seabad' }, '这个环境没有 Canvas 2D，星海画不出来。') : null,
+        h('div', { className: 'umem-seahint' }, '左键拖动旋转 · 右键拖动平移 · 滚轮对着光标缩放 · 点星看原文 · Esc 关闭'),
+      );
+    }
+
     function Panel() {
       const [status, setStatus] = useState('loading');
       const [dir, setDir] = useState('');
@@ -486,8 +2151,48 @@ window.__ModuleLoader__.load({
       // 注入预览：`null` = 收着；打开时向宿主取一次「此刻真正在用」的文本，
       // 不自己拼、不缓存，避免预览和真实注入各说各话。
       const [preview, setPreview] = useState(null);
+      // 记忆海：全屏只读浮层。开关只存在这个面板实例里，关掉页面就没了。
+      const [seaOpen, setSeaOpen] = useState(false);
       const [previewBusy, setPreviewBusy] = useState(false);
       const [ui, setUi] = useState(readUi);
+      // 记忆海里「工作流 / 目标」两片的显隐。整个面板共用一个开关，不是按会话记；
+      // 默认都显示。它只决定画不画，不删数据、也不影响注入。放在 Panel 这一层，
+      // 因为图例和设置页两处都要写它。
+      const setSeaLabel = function (label, shown) {
+        const base = typeof ui === 'object' && ui !== null ? ui : {};
+        const next = {
+          hidden: (base.hidden || []).slice(),
+          preset: base.preset || 'all',
+          dot: base.dot !== false,
+          seaHidden: (base.seaHidden || []).filter(function (value) {
+            return value !== label;
+          }),
+          chips: (base.chips || []).slice(),
+        };
+        if (!shown) next.seaHidden.push(label);
+        setUi(next);
+        writeUi(next);
+        setMessage(null);
+      };
+      // 会话输入框两个 chip 的显隐。同样只存在浏览器里：藏掉只是看不见，会话的
+      // 工作流/目标还在，注入也没变；面板设置里随时能再打开。
+      const setChip = function (kind, shown) {
+        const base = typeof ui === 'object' && ui !== null ? ui : {};
+        const chips = (base.chips || []).filter(function (value) {
+          return value !== kind;
+        });
+        if (!shown) chips.push(kind);
+        const next = {
+          hidden: (base.hidden || []).slice(),
+          preset: base.preset || 'all',
+          dot: base.dot !== false,
+          seaHidden: (base.seaHidden || []).slice(),
+          chips: chips,
+        };
+        setUi(next);
+        writeUi(next);
+        setMessage(null);
+      };
       // Per-file injection tier, served by the host (source of truth: memory-tiers.json).
       // '' = still loading; the selects stay disabled until the real values arrive.
       const [tiers, setTiers] = useState({});
@@ -517,6 +2222,12 @@ window.__ModuleLoader__.load({
       const [modePath, setModePath] = useState('');
       const [modeForm, setModeForm] = useState(null);
       const [modeBusy, setModeBusy] = useState('');
+      // 详情正文单独一个 loading 标志：打开编辑器时先把它拉回来，拉的过程中
+      // 保存按钮要挡住，否则会拿空字符串把文件覆盖掉。
+      const [modeDetailBusy, setModeDetailBusy] = useState(false);
+      // 卡片上的流程图是懒加载的：只有点了「看流程」的那一条才去读详情文件，
+      // 其余卡片一个字节都不付。缓存按 id 存整份详情文本。
+      const [modeDetails, setModeDetails] = useState({});
 
       const loadModes = useCallback(async () => {
         try {
@@ -891,6 +2602,45 @@ window.__ModuleLoader__.load({
       // ---- 工作流 / 短期目标 面板动作 ---------------------------------------
       // 列表只有四种写操作：存一条、删一条、设默认、开关一次会话的选择。
       // 每次写完都重读，面板显示的就是磁盘上的东西，而不是客户端的推测。
+
+      // 编辑带详情的工作流时，先把详情文件的整份正文取回来。服务端保存的是
+      // 整份文本，不取就改等于清空。
+      const openModeEditor = useCallback(async function (kind, item) {
+        setMessage(null);
+        const file = typeof item.file === 'string' ? item.file : '';
+        setModeForm({
+          kind: kind,
+          id: item.id,
+          name: item.name,
+          body: item.body,
+          file: file,
+          detail: '',
+          detailLoaded: file === '',
+          picked: '',
+          edge: null,
+        });
+        if (file === '') return;
+        setModeDetailBusy(true);
+        try {
+          const data = await call('modeDetail', { id: item.id });
+          if (data && data.ok === true) {
+            setModeForm(function (prev) {
+              if (prev === null || prev.id !== item.id) return prev;
+              return Object.assign({}, prev, {
+                detail: typeof data.text === 'string' ? data.text : '',
+                detailLoaded: true,
+              });
+            });
+          } else {
+            setMessage({ kind: 'err', text: '详情读取失败：' + String((data && data.error) || '未知原因') });
+          }
+        } catch (error) {
+          setMessage({ kind: 'err', text: '详情读取失败：' + String(error && error.message ? error.message : error) });
+        } finally {
+          setModeDetailBusy(false);
+        }
+      }, []);
+
       const modeSubmit = useCallback(
         async function () {
           if (modeForm === null) return;
@@ -902,12 +2652,19 @@ window.__ModuleLoader__.load({
           setModeBusy('save');
           setMessage(null);
           try {
-            const data = await call('modeSave', {
+            const payload = {
               kind: modeForm.kind,
               id: modeForm.id,
               name: modeForm.name,
               body: modeForm.body,
-            });
+            };
+            // 空文件名 = 这条工作流没有树状详情，字段不出现，老数据格式不变。
+            const file = typeof modeForm.file === 'string' ? modeForm.file.trim() : '';
+            if (file !== '') payload.file = file;
+            // 只在真正拿到过详情正文、或者用户写过时发；否则不发，服务端不会
+            // 覆盖已有文件（加载失败时保存不该把详情抹掉）。
+            if (typeof modeForm.detail === 'string' && modeForm.detail.trim() !== '') payload.detail = modeForm.detail;
+            const data = await call('modeSave', payload);
             if (!data || data.ok !== true) throw new Error((data && data.error) || '保存失败');
             setModes({
               workflows: Array.isArray(data.workflows) ? data.workflows : [],
@@ -916,6 +2673,13 @@ window.__ModuleLoader__.load({
             });
             setModePath(typeof data.path === 'string' ? data.path : '');
             setModeForm(null);
+            // 保存后详情可能变了，卡片上那张缓存的流程图作废。
+            setModeDetails(function (prev) {
+              if (typeof prev[modeForm.id] !== 'string') return prev;
+              const next = Object.assign({}, prev);
+              delete next[modeForm.id];
+              return next;
+            });
             setMessage({
               kind: 'ok',
               text: editing
@@ -934,8 +2698,7 @@ window.__ModuleLoader__.load({
         [modeForm],
       );
 
-      const modeRemove = useCallback(
-        async function (kind, item) {
+      const modeRemove = useCallback(        async function (kind, item) {
           if (!window.confirm('删除「' + item.name + '」？删除后，选了它的会话会回到默认（工作流）或不再有目标（短期目标）。')) {
             return;
           }
@@ -950,6 +2713,12 @@ window.__ModuleLoader__.load({
               defaultWorkflow: typeof data.defaultWorkflow === 'string' ? data.defaultWorkflow : '',
             });
             if (modeForm !== null && modeForm.id === item.id) setModeForm(null);
+            setModeDetails(function (prev) {
+              if (typeof prev[item.id] !== 'string') return prev;
+              const next = Object.assign({}, prev);
+              delete next[item.id];
+              return next;
+            });
             setMessage({ kind: 'ok', text: '已删除「' + item.name + '」。' });
           } catch (error) {
             setMessage({
@@ -1014,10 +2783,11 @@ window.__ModuleLoader__.load({
 
       const isPending = active === PENDING_KEY;
       const isTemp = active === TEMP_KEY;
-      const isModes = active === MODES_KEY;
+      const isWorkflow = active === WORKFLOW_KEY;
+      const isGoal = active === GOAL_KEY;
       const isSettings = active === SETTINGS_KEY;
-      // 四个伪标签页背后都没有记忆文件：没有编辑器，也没有「未保存」可言。
-      const isPseudo = isPending || isTemp || isModes || isSettings;
+      // 伪标签页背后都没有记忆文件：没有编辑器，也没有「未保存」可言。
+      const isPseudo = isPending || isTemp || isWorkflow || isGoal || isSettings;
       const current = isPseudo
         ? TABS.find((entry) => entry.file === active) || TABS[TABS.length - 1]
         : FILES.find((entry) => entry.file === active) || FILES[0];
@@ -1429,10 +3199,133 @@ window.__ModuleLoader__.load({
       // 工作流 / 短期目标。两套列表在同一页，因为它们的生命周期一样：写一次，
       // 然后在每个会话里各选各的。卡片直接展开正文——这些是给模型看的指令，
       // 不是标题清单，看不懂正文就没法判断该选哪一条。
-      function modeArea() {
+      // 卡片上的「看流程」：读一次详情文件、画出步骤图；再点一次收起并丢掉缓存。
+      // 失败只报一句，不动任何数据。
+      async function toggleModeFlow(item) {
+        if (typeof item.file !== 'string' || item.file === '') return;
+        if (typeof modeDetails[item.id] === 'string') {
+          setModeDetails(function (prev) {
+            const next = Object.assign({}, prev);
+            delete next[item.id];
+            return next;
+          });
+          return;
+        }
+        try {
+          const data = await call('modeDetail', { id: item.id });
+          if (!data || data.ok !== true) throw new Error((data && data.error) || '未知原因');
+          setModeDetails(function (prev) {
+            return Object.assign({}, prev, { [item.id]: typeof data.text === 'string' ? data.text : '' });
+          });
+        } catch (error) {
+          setMessage({ kind: 'err', text: '流程读取失败：' + String(error && error.message ? error.message : error) });
+        }
+      }
+
+      // 一条列表一个分页（0.9.1）：工作流讲「AI 该怎么干活」，短期目标讲「这次
+      // 要做什么」。合在一页时，工作流一多就把目标挤到几屏之外，而两套正文都是
+      // 长文本——同一页里读完两套不现实。存储仍是同一个 modes.json，芯片照旧。
+      function modeArea(activeKind) {
         const busy = modeBusy !== '';
-        const section = function (kind, title, note) {
+        const section = function (kind) {
           const list = kind === 'workflow' ? modes.workflows : modes.goals;
+          // 树状详情：一条工作流可以把步骤正文放进 memory/workflows/<file>.md，
+          // 常驻的只有上面那段骨架。文件名留空 = 没有详情，老格式一个字节都不变。
+          const detailFields = function (keyPrefix) {
+            if (kind !== 'workflow') return [];
+            const fileValue = typeof modeForm.file === 'string' ? modeForm.file : '';
+            const locked = busy || modeDetailBusy;
+            const setField = function (patch) {
+              setModeForm(function (prev) { return Object.assign({}, prev, patch); });
+            };
+            return [
+              h(
+                'div',
+                { key: keyPrefix + 'file', className: 'umem-formrow' },
+                h('input', {
+                  className: 'umem-input',
+                  style: { flex: 1 },
+                  spellCheck: false,
+                  disabled: locked,
+                  placeholder: '步骤详情文件名（可空，例如 plugin.md）。填了它，正文只留骨架，步骤走到才读。',
+                  value: fileValue,
+                  onChange: function (event) {
+                    const value = event.target.value;
+                    setModeForm(function (prev) {
+                      return Object.assign({}, prev, { file: value, detail: value.trim() === '' ? '' : prev.detail });
+                    });
+                  },
+                }),
+              ),
+              fileValue.trim() === ''
+                ? null
+                : h(
+                    'div',
+                    { key: keyPrefix + 'hint', className: 'umem-msg' },
+                    modeDetailBusy
+                      ? '正在读取详情…'
+                      : '详情文件：memory/workflows/' + fileValue.trim() + '（用 ## 步骤号 标题 分节；模型走到哪步读哪节）',
+                  ),
+              fileValue.trim() === ''
+                ? null
+                : h('textarea', {
+                    key: keyPrefix + 'body',
+                    className: 'umem-note umem-bigt',
+                    spellCheck: false,
+                    disabled: locked,
+                    placeholder: '详情正文：用 ## 步骤号 分节，例如 ## P1.b 注入文本……',
+                    value: modeForm.detail,
+                    onChange: function (event) {
+                      const value = event.target.value;
+                      setField({ detail: value });
+                    },
+                  }),
+              fileValue.trim() === ''
+                ? null
+                : h(StepGraph, {
+                    key: keyPrefix + 'graph',
+                    text: modeForm.detail,
+                    picked: typeof modeForm.picked === 'string' ? modeForm.picked : '',
+                    onPick: function (id) { setField({ picked: id, edge: null }); },
+                    edge: modeForm.edge || null,
+                    onPickEdge: function (edge) { setField({ edge: edge, picked: '' }); },
+                    onAdd: function () {
+                      const after = typeof modeForm.picked === 'string' ? modeForm.picked : '';
+                      const added = insertStep(modeForm.detail, after, '新步骤');
+                      setField({ detail: added.text, picked: added.id });
+                    },
+                  }),
+              fileValue.trim() === '' || modeForm.detail.trim() === ''
+                ? null
+                : h(
+                    'div',
+                    { key: keyPrefix + 'graphtip', className: 'umem-msg' },
+                    '点节点改这一步的正文；点连线改它的条件、换终点，或整条删掉。',
+                  ),
+              fileValue.trim() === '' || modeForm.detail.trim() === '' || !modeForm.edge
+                ? null
+                : h(EdgeEditor, {
+                    key: keyPrefix + 'edge',
+                    text: modeForm.detail,
+                    edge: modeForm.edge,
+                    onChange: setField,
+                  }),
+              fileValue.trim() === '' || modeForm.detail.trim() === '' || modeForm.picked === ''
+                ? null
+                : h(StepEditor, {
+                    key: keyPrefix + 'step',
+                    text: modeForm.detail,
+                    picked: modeForm.picked,
+                    onChange: setField,
+                    onRemove: function (id) {
+                      setField({ detail: removeStep(modeForm.detail, id), picked: '' });
+                    },
+                  }),
+              fileValue.trim() === '' || modeForm.detail.trim() === ''
+                ? null
+                : h(ModeTree, { key: keyPrefix + 'preview', text: modeForm.detail }),
+            ];
+          };
           const card = function (item) {
             const isDefault = kind === 'workflow' && modes.defaultWorkflow === item.id;
             if (modeForm !== null && modeForm.kind === kind && modeForm.id !== '' && modeForm.id === item.id) {
@@ -1467,6 +3360,8 @@ window.__ModuleLoader__.load({
                     setModeForm((prev) => Object.assign({}, prev, { body: value }));
                   },
                 }),
+                h(ModeTree, { key: 'preview', text: modeForm.body }),
+                ...detailFields('edit'),
                 h(
                   'div',
                   { className: 'umem-formrow' },
@@ -1482,14 +3377,16 @@ window.__ModuleLoader__.load({
             return h(
               'div',
               { key: item.id, className: 'umem-card umem-modecard', 'data-on': isDefault ? '1' : '0' },
-              h(
-                'div',
-                { className: 'umem-cardhead' },
+              h('div', { className: 'umem-cardhead' },
                 h('span', { className: 'umem-target' }, item.name),
                 isDefault ? h('span', { className: 'umem-badge' }, '默认') : null,
+                typeof item.file === 'string' && item.file !== ''
+                  ? h('span', { className: 'umem-badge' }, '树状详情')
+                  : null,
                 h('span', { className: 'umem-stage' }, item.body.length + ' 字'),
               ),
-              h('pre', { className: 'umem-modebody' }, item.body.length > 220 ? item.body.slice(0, 220) + '…' : item.body),
+              h(ModeTree, { text: item.body }),
+              typeof modeDetails[item.id] === 'string' ? h(StepGraph, { text: modeDetails[item.id], picked: '' }) : null,
               h(
                 'div',
                 { className: 'umem-cardfoot' },
@@ -1498,13 +3395,21 @@ window.__ModuleLoader__.load({
                   {
                     className: 'umem-btn',
                     disabled: busy,
-                    onClick: function () {
-                      setModeForm({ kind: kind, id: item.id, name: item.name, body: item.body });
-                      setMessage(null);
-                    },
+                    onClick: function () { void openModeEditor(kind, item); },
                   },
                   '编辑',
                 ),
+                typeof item.file === 'string' && item.file !== ''
+                  ? h(
+                      'button',
+                      {
+                        className: 'umem-btn',
+                        disabled: busy,
+                        onClick: function () { void toggleModeFlow(item); },
+                      },
+                      typeof modeDetails[item.id] === 'string' ? '收起流程' : '看流程',
+                    )
+                  : null,
                 kind === 'workflow'
                   ? h(
                       'button',
@@ -1532,7 +3437,18 @@ window.__ModuleLoader__.load({
           return h(
             'div',
             { className: 'umem-modesec', key: kind },
-            h('div', { className: 'umem-sectitle' }, title, h('span', { className: 'umem-sub' }, note)),
+            h(
+              'div',
+              { className: 'umem-sectitle' },
+              h(
+                'span',
+                { className: 'umem-sub' },
+                (list.length > 0 ? list.length + ' 条 · ' : '') +
+                  (kind === 'workflow'
+                    ? '可设一个默认；会话里没选过的就跟随默认'
+                    : '没有默认，不选就完全不加——不会拿上一次的目标凑数'),
+              ),
+            ),
             list.length === 0 && !creating
               ? h('div', { className: 'umem-msg' }, '还没有。点下面的按钮写第一条；不写就什么都不影响。')
               : null,
@@ -1569,6 +3485,8 @@ window.__ModuleLoader__.load({
                       setModeForm((prev) => Object.assign({}, prev, { body: value }));
                     },
                   }),
+                  h(ModeTree, { key: 'preview', text: modeForm.body }),
+                  ...detailFields('new'),
                   h(
                     'div',
                     { className: 'umem-formrow' },
@@ -1589,7 +3507,7 @@ window.__ModuleLoader__.load({
                       className: 'umem-btn',
                       disabled: busy,
                       onClick: function () {
-                        setModeForm({ kind: kind, id: '', name: '', body: '' });
+                        setModeForm({ kind: kind, id: '', name: '', body: '', file: '', detail: '', detailLoaded: true, picked: '', edge: null });
                         setMessage(null);
                       },
                     },
@@ -1601,8 +3519,7 @@ window.__ModuleLoader__.load({
         return h(
           'div',
           { className: 'umem-modes' },
-          section('workflow', '工作流', '可设一个默认；会话里没选过的就跟随默认'),
-          section('goal', '短期目标', '没有默认，不选就完全不加——不会拿上一次的目标凑数'),
+          section(activeKind),
           h(
             'div',
             { className: 'umem-arch' },
@@ -1850,7 +3767,7 @@ window.__ModuleLoader__.load({
 
       function settingsArea() {
         const apply = function (hidden, preset) {
-          const next = { hidden: hidden.slice(), preset: preset, dot: ui.dot !== false };
+          const next = { hidden: hidden.slice(), preset: preset, dot: ui.dot !== false, seaHidden: (ui.seaHidden || []).slice(), chips: (ui.chips || []).slice() };
           setUi(next);
           writeUi(next);
           setMessage(null);
@@ -1858,7 +3775,7 @@ window.__ModuleLoader__.load({
         // The red-dot switch is the one setting here that is not about tabs, so it
         // writes the whole object instead of going through `apply`.
         const setDot = function (on) {
-          const next = { hidden: ui.hidden.slice(), preset: ui.preset, dot: on === true };
+          const next = { hidden: ui.hidden.slice(), preset: ui.preset, dot: on === true, seaHidden: (ui.seaHidden || []).slice(), chips: (ui.chips || []).slice() };
           setUi(next);
           writeUi(next);
           setMessage(null);
@@ -1965,6 +3882,49 @@ window.__ModuleLoader__.load({
             { className: 'umem-msg' },
             '隐藏只影响面板看不看得到，不影响注入：藏起来的记忆照样每轮都会进上下文。要让它真的不整段注入，用上面「注入层级」把它改成索引或手动。',
           ),
+          h('div', { className: 'umem-sectitle' }, '记忆海'),
+          ['工作流', '目标'].map(function (label) {
+            return h(
+              'label',
+              { key: 'sea-' + label, className: 'umem-label' },
+              h('input', {
+                type: 'checkbox',
+                checked: (ui.seaHidden || []).indexOf(label) < 0,
+                onChange: function (event) {
+                  setSeaLabel(label, event.target.checked);
+                },
+              }),
+              '记忆海里显示' + label,
+            );
+          }),
+          h(
+            'div',
+            { className: 'umem-msg' },
+            '这里只管记忆海里那两片星画不画；工作流和目标本身还在，编辑页也没少。默认都显示。',
+          ),
+          h('div', { className: 'umem-sectitle' }, '会话输入框'),
+          [
+            ['workflow', '工作流按钮'],
+            ['goal', '短期目标按钮'],
+          ].map(function (pair) {
+            return h(
+              'label',
+              { key: 'chip-' + pair[0], className: 'umem-label' },
+              h('input', {
+                type: 'checkbox',
+                checked: (ui.chips || []).indexOf(pair[0]) < 0,
+                onChange: function (event) {
+                  setChip(pair[0], event.target.checked);
+                },
+              }),
+              '显示' + pair[1],
+            );
+          }),
+          h(
+            'div',
+            { className: 'umem-msg' },
+            '收起只是输入框旁不再显示那个按钮；这个会话选的工作流/目标照旧生效，注入不变。默认都显示。',
+          ),
 
           h(
             'div',
@@ -1978,6 +3938,20 @@ window.__ModuleLoader__.load({
         'div',
         { className: 'umem-root' },
         style,
+        renderOverlay(
+          seaOpen
+            ? h(MemorySea, {
+                docs: docs,
+                workflows: modes.workflows,
+                goals: modes.goals,
+                hiddenLabels: ui.seaHidden,
+                onToggleLabel: setSeaLabel,
+                onClose: function () {
+                  setSeaOpen(false);
+                },
+              })
+            : null,
+        ),
         h(
           'div',
           { className: 'umem-head' },
@@ -2029,6 +4003,17 @@ window.__ModuleLoader__.load({
               },
               previewBusy ? '读取中…' : preview ? '收起预览' : '预览注入',
             ),
+            h(
+              'button',
+              {
+                className: 'umem-btn',
+                disabled: status !== 'ready',
+                onClick: function () {
+                  setSeaOpen(true);
+                },
+              },
+              '记忆海',
+            ),
           ),
         ),
         preview
@@ -2070,7 +4055,8 @@ window.__ModuleLoader__.load({
             const pseudo =
               entry.file === PENDING_KEY ||
               entry.file === TEMP_KEY ||
-              entry.file === MODES_KEY ||
+              entry.file === WORKFLOW_KEY ||
+              entry.file === GOAL_KEY ||
               entry.file === SETTINGS_KEY;
             const entryDirty = pseudo ? false : docSignature(docs[entry.file]) !== (savedDocs[entry.file] || '');
             const badge =
@@ -2091,7 +4077,7 @@ window.__ModuleLoader__.load({
                   setMessage(null);
                   if (entry.file === PENDING_KEY) void loadSuggestions();
                   if (entry.file === TEMP_KEY) void loadTemp();
-                  if (entry.file === MODES_KEY) void loadModes();
+                  if (entry.file === WORKFLOW_KEY || entry.file === GOAL_KEY) void loadModes();
                 },
               },
               entry.title,
@@ -2125,11 +4111,13 @@ window.__ModuleLoader__.load({
             ? waitingArea()
             : isTemp
               ? tempArea()
-              : isModes
-                ? modeArea()
-                : isSettings
-                  ? settingsArea()
-                  : entryArea(),
+              : isWorkflow
+                ? modeArea('workflow')
+                : isGoal
+                  ? modeArea('goal')
+                  : isSettings
+                    ? settingsArea()
+                    : entryArea(),
         ),
         h(
           'div',
@@ -2141,7 +4129,7 @@ window.__ModuleLoader__.load({
                   className: 'umem-btn',
                   onClick: function () {
                     if (isTemp) void loadTemp();
-                    else if (isModes) void loadModes();
+                    else if (isWorkflow || isGoal) void loadModes();
                     else void loadSuggestions();
                   },
                 },
@@ -2188,9 +4176,11 @@ window.__ModuleLoader__.load({
                 ? '「采纳」只是通知 AI 下一轮来写；左下角补充框里的字，也是点「采纳」那一刻才存下来。采纳后到 AI 下一轮开跑之前，可以「撤销采纳」。'
                 : isTemp
                   ? '临时记忆有自己的预算（默认 1200 字符），不吃长期记忆的额度。只在被明确要求时才新增；标成完成的条目立刻从注入里消失——「完成即清理」，数据留在这里可恢复。'
-                  : isModes
-                    ? '工作流有默认，短期目标没有：没选目标的会话不会带任何目标。改完不用重启；选过的会话下一步就用新正文。'
-                    : isSettings
+                  : isWorkflow
+                    ? '工作流有默认：没单独选过的会话都跟随它，chip 里选「不用」可以关掉默认。改完不用重启，选过的会话下一步就用新正文。'
+                    : isGoal
+                      ? '短期目标没有默认，也不沿用上一次：没选目标的会话不会带任何目标。改完不用重启，选过的会话下一步就用新正文。'
+                      : isSettings
                       ? '这里的开关只改变面板，不改变注入；想让它真的不进上下文，得删改文件内容。'
                       : '每条是一个条目：整条进上下文，或整条不进。标了「固定」的条目在预算不够时优先保留；手改文件时在条目上一行写 <!-- keep --> 也一样。保存后立即生效，无需重启。',
           ),
@@ -2238,6 +4228,17 @@ window.__ModuleLoader__.load({
               { name: 'conversation.input.left', id: GOAL_CHIP_ID, order: GOAL_CHIP_ORDER },
               function GoalChip(props) {
                 return h(ModeChip, { sessionId: props.sessionId, kind: 'goal' });
+              },
+            );
+          }),
+        );
+        // 第三个 chip：当前步骤。没有状态时它自己返回 null，不占位。
+        own(
+          ctx.slots.inject('conversation.input.left', function () {
+            return ctx.slots.register(
+              { name: 'conversation.input.left', id: STEP_CHIP_ID, order: STEP_CHIP_ORDER },
+              function StepNowChip(props) {
+                return h(StepChip, { sessionId: props.sessionId });
               },
             );
           }),

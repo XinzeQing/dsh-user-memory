@@ -1,7 +1,7 @@
 {
   "name": "dsh-user-memory",
-  "version": "0.8.4",
-  "description": "User-authored tiered memory for DeepSeek Harness: must/should rules, user profile, and agent behavior setting, injected as a system-prompt section, plus a temporary working set (cross-session handoffs, stage goals, waiting items) that leaves the prompt as soon as it is finished, plus per-conversation 工作流 / 短期目标 picked from chips beside the composer. Chinese graphical panel for viewing and editing all of it. Writes only ever happen when the user asks or saves.",
+  "version": "0.9.0",
+  "description": "User-authored tiered memory for DeepSeek Harness: must/should rules, user profile, and agent behavior setting, injected as a system-prompt section, plus a temporary working set (cross-session handoffs, stage goals, waiting items) that leaves the prompt as soon as it is finished, plus per-conversation 宸ヤ綔娴?/ 鐭湡鐩爣 picked from chips beside the composer. Chinese graphical panel for viewing and editing all of it. Writes only ever happen when the user asks or saves.",
   "license": "MIT",
   "repository": {
     "type": "git",

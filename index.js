@@ -170,6 +170,32 @@ const MAX_READ_CHARS = 12000
 const MAX_MODE_NAME = 40
 const MAX_MODE_BODY = 12000
 const MAX_MODES_PER_KIND = 60
+/**
+ * A workflow may keep its step details in a file of its own, read one section
+ * at a time. The outline stays resident; the steps cost nothing until the model
+ * gets to them. Files live in a subdirectory so the five-file memory scaffold is
+ * untouched, and the name is checked here so `step`/`file` can never escape it.
+ */
+const WORKFLOW_DETAIL_DIR = 'workflows'
+const WORKFLOW_DETAIL_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.md$/
+const MAX_DETAIL_CHARS = 40000
+/**
+ * A step may say where it goes next, written right under its heading:
+ *
+ *   ## P2 版本号
+ *   next: P3 验证（五项全绿） | P4 红线（少一条就不发）
+ *   gate: user
+ *
+ * These two lines are the only graph the plugin understands. The condition in
+ * the brackets is text for the model, never evaluated here — the host has no
+ * idea what "五项全绿" means, and guessing would be worse than passing it on.
+ * No `next:` line means the plain chain (the following step), so a linear
+ * workflow costs nothing and stays readable as markdown.
+ */
+const STEP_NEXT_LINE = /^\s*next\s*[:：]\s*(.*)$/i
+const STEP_GATE_LINE = /^\s*gate\s*[:：]\s*(.*)$/i
+/** Outgoing-edge ids that mean "stop here" instead of naming another step. */
+const STEP_END_IDS = new Set(['-', 'end', '结束'])
 /** Session picks are tiny; this only stops an ever-growing map. Oldest go first. */
 const MAX_SESSION_PICKS = 400
 
@@ -1112,6 +1138,9 @@ export async function apply(ctx, config = {}) {
   // directory exactly as before (and the scaffold test's five files stay five).
   const modesPath = join(dir, MODES_FILE)
   let modes = { workflows: [], goals: [], defaultWorkflow: '', sessions: {} }
+  // 会话此刻读到工作流的哪一步。只活在宿主内存里：它是「正在看哪」，不是记忆，
+  // 重启清零；也不写 modes.json。键是会话 id，值是最后一次 workflow_read 的落点。
+  const stepStatus = new Map()
 
   const cleanMode = (item) => {
     if (item === null || typeof item !== 'object') return null
@@ -1119,13 +1148,17 @@ export async function apply(ctx, config = {}) {
     const name = typeof item.name === 'string' ? item.name.trim().slice(0, MAX_MODE_NAME) : ''
     const body = typeof item.body === 'string' ? item.body : ''
     if (id === '' || name === '' || body.trim() === '') return null
-    return {
+    const entry = {
       id,
       name,
       body,
       createdAt: typeof item.createdAt === 'string' ? item.createdAt : '',
       updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
     }
+    // Only present when set: a workflow without details must serialise back
+    // byte-identical to what an older version wrote.
+    if (typeof item.file === 'string' && WORKFLOW_DETAIL_FILE.test(item.file)) entry.file = item.file
+    return entry
   }
 
   const normalizeModes = (raw) => {
@@ -1196,7 +1229,20 @@ export async function apply(ctx, config = {}) {
     return findMode('goal', pick)
   }
 
-  const renderMode = (label, item) => (item === null ? '' : `## ${label}：${item.name}\n\n${item.body}`)
+  const renderMode = (label, item) => {
+    if (item === null) return ''
+    // A workflow with a detail file keeps only its outline resident. The steps
+    // are fetched by id when the model actually reaches them — and a workflow
+    // without `file` produces exactly the same text as before, so nothing that
+    // already exists pays for this feature.
+    const detail =
+      typeof item.file === 'string'
+        ? `\n\n（这条工作流的步骤详情放在 ${item.file} 里。走到哪一步才调 workflow_read(name: "${item.name}", step: "<步骤号>") 取那一节；不要一次把所有步骤读完。` +
+          '每一步会连同「下一步」一起返回：那里写着这一步该走向哪几步、各自在什么条件下成立——按条件选，条件都不成立就回上一步补齐，别硬跳；写着「闸门」的步骤要等用户明确同意。' +
+          '只有写「无下一步」才算这条工作流走完了。）'
+        : ''
+    return `## ${label}：${item.name}\n\n${item.body}${detail}`
+  }
 
   // Auto mode injects a MENU instead of a workflow. The menu must stay stable
   // and small: it is part of the cached prefix, and it must never look like a
@@ -1535,6 +1581,149 @@ export async function apply(ctx, config = {}) {
     },
   }
 
+  /**
+   * Slice one `##`/`###` section out of a markdown text, matching by substring.
+   * Shared by `memory_read` and `workflow_read`: "read the section" is the common
+   * case, and paying for the whole file to answer it is waste.
+   */
+  const sliceSection = (raw, wanted) => {
+    const lines = raw.split(/\r?\n/)
+    const start = lines.findIndex((line) => /^#{2,3}\s+/.test(line) && line.replace(/^#{2,3}\s+/, '').includes(wanted))
+    if (start < 0) return null
+    const level = (lines[start].match(/^#+/) || ['##'])[0].length
+    let end = lines.length
+    for (let i = start + 1; i < lines.length; i += 1) {
+      const match = lines[i].match(/^(#{1,6})\s+/)
+      if (match !== null && match[1].length <= level) {
+        end = i
+        break
+      }
+    }
+    return lines.slice(start, end).join('\n').trim()
+  }
+
+  /** The step ids a detail file declares: the first word of every `##`/`###` heading. */
+  const detailSteps = (raw) =>
+    raw
+      .split(/\r?\n/)
+      .filter((line) => /^#{2,3}\s+/.test(line))
+      .map((line) => {
+        const title = line.replace(/^#{2,3}\s+/, '').trim()
+        const id = title.split(/\s+/)[0]
+        return { id, title }
+      })
+
+  /**
+   * Split a `next:` value on pipes/commas, but only outside brackets: a comma
+   * inside `（…）` belongs to the condition, not to the list of targets.
+   */
+  const splitEdgePieces = (value) => {
+    const out = []
+    let depth = 0
+    let piece = ''
+    for (const ch of String(value)) {
+      if (ch === '（' || ch === '(') {
+        depth += 1
+        piece += ch
+      } else if (ch === '）' || ch === ')') {
+        depth = Math.max(0, depth - 1)
+        piece += ch
+      } else if (depth === 0 && '|｜,，;；'.includes(ch)) {
+        out.push(piece)
+        piece = ''
+      } else {
+        piece += ch
+      }
+    }
+    out.push(piece)
+    return out
+  }
+
+  /**
+   * `P2（五项全绿） | P3（只动面板）` → `[{id:'P2', when:'五项全绿'}, ...]`.
+   * Accepts ASCII or full-width brackets and either a pipe or a comma between
+   * targets, because both spellings show up when a human writes these by hand.
+   */
+  const parseNextTargets = (value) => {
+    const out = []
+    for (const piece of splitEdgePieces(value)) {
+      const text = piece.trim()
+      if (text === '') continue
+      let id = text
+      let when = ''
+      const bracket = text.match(/^(.*?)\s*[（(]\s*(.*?)\s*[）)]\s*$/)
+      if (bracket !== null) {
+        id = bracket[1].trim()
+        when = bracket[2].trim()
+      }
+      const colon = id.match(/^([^\s:：]+?)\s*[:：]\s*(.+)$/)
+      if (colon !== null && when === '') {
+        id = colon[1].trim()
+        when = colon[2].trim()
+      }
+      if (id === '') continue
+      out.push({ id, when })
+    }
+    return out
+  }
+
+  /**
+   * Parse a detail file into steps with their wiring. Metadata is only read in
+   * the header zone right under a heading (blank lines allowed, nothing else),
+   * so a `next:` that appears inside a step's prose or a code block stays text.
+   */
+  const detailNodes = (raw) => {
+    const nodes = []
+    let current = null
+    let header = false
+    for (const line of raw.split(/\r?\n/)) {
+      const heading = line.match(/^(#{2,3})\s+(.*)$/)
+      if (heading !== null) {
+        const title = heading[2].trim()
+        current = { id: title.split(/\s+/)[0], title, body: [], next: [], gate: '' }
+        nodes.push(current)
+        header = true
+        continue
+      }
+      if (current === null) continue
+      if (header && line.trim() !== '') {
+        const next = line.match(STEP_NEXT_LINE)
+        if (next !== null) {
+          current.next = parseNextTargets(next[1])
+          continue
+        }
+        const gate = line.match(STEP_GATE_LINE)
+        if (gate !== null) {
+          current.gate = gate[1].trim()
+          continue
+        }
+        header = false
+      }
+      current.body.push(line)
+    }
+    return nodes.map((node) => Object.assign({}, node, { body: node.body.join('\n').trim() }))
+  }
+
+  /**
+   * Where a step goes next. An explicit `next:` wins; otherwise the plain chain
+   * points at the following step, and the last step ends. Targets that name no
+   * step in this file are dropped (the panel shows them as broken instead, so a
+   * typo never lets the model walk into a step that does not exist).
+   */
+  const outgoingSteps = (nodes, index) => {
+    const node = nodes[index]
+    const known = new Set(nodes.map((entry) => entry.id))
+    const explicit = node.next.length > 0
+    const targets = explicit ? node.next : index + 1 < nodes.length ? [{ id: nodes[index + 1].id, when: '' }] : []
+    return targets.filter((target) => STEP_END_IDS.has(target.id) || known.has(target.id))
+  }
+
+  const readDetail = async (file) => {
+    if (typeof file !== 'string' || file === '') return ''
+    if (!WORKFLOW_DETAIL_FILE.test(file)) return ''
+    return await readFile(join(dir, WORKFLOW_DETAIL_DIR, file), 'utf8').catch(() => '')
+  }
+
   const readTool = {
     name: 'memory_read',
     description:
@@ -1561,21 +1750,9 @@ export async function apply(ctx, config = {}) {
       let body = raw
       const wanted = typeof args?.section === 'string' ? args.section.replace(/^#{1,6}\s*/, '').trim() : ''
       if (wanted !== '') {
-        // Slice one heading (## / ###) out of the file: "read the section" is the
-        // common case, and paying for the whole file to answer it is waste.
-        const lines = raw.split(/\r?\n/)
-        const start = lines.findIndex((line) => /^#{2,3}\s+/.test(line) && line.replace(/^#{2,3}\s+/, '').includes(wanted))
-        if (start < 0) throw new Error(`${file} 里没有标题包含「${wanted}」的一节`)
-        const level = (lines[start].match(/^#+/) || ['##'])[0].length
-        let end = lines.length
-        for (let i = start + 1; i < lines.length; i += 1) {
-          const match = lines[i].match(/^(#{1,6})\s+/)
-          if (match !== null && match[1].length <= level) {
-            end = i
-            break
-          }
-        }
-        body = lines.slice(start, end).join('\n').trim()
+        const sliced = sliceSection(raw, wanted)
+        if (sliced === null) throw new Error(`${file} 里没有标题包含「${wanted}」的一节`)
+        body = sliced
       }
       const truncated = body.length > MAX_READ_CHARS
       return { file, text: truncated ? `${body.slice(0, MAX_READ_CHARS)}\n…（已截断，全文共 ${body.length} 字）` : body, truncated }
@@ -1585,25 +1762,138 @@ export async function apply(ctx, config = {}) {
   const workflowReadTool = {
     name: 'workflow_read',
     description:
-      '读取一条已定义的工作流（或短期目标）的完整正文。工作流设为「自动」时，上下文里只有名字与首句组成的菜单——判断这一轮确实属于其中一条之后，先调它读全文再照它执行。',
+      '读取一条已定义的工作流（或短期目标）。不带 step 时返回整条正文（工作流的常驻骨架，可能只有几行）；带了 step 就只返回详情文件里那一节。' +
+      '工作流正文末尾如果写了「详情放在 xxx.md 里」，说明它有树状详情：先照骨架判断该走哪一步，再按步骤号取那一节，不要一次读完。' +
+      '读到一步时会连带返回「下一步」：那一步自己写的结果（可以有多条，各带成立条件），没写的就串到文件里的下一个步骤。' +
+      '照它的条件选下一个；条件都不成立就回上一步把缺的补齐，不要硬往下跳。写着「闸门」的步骤必须等用户明确同意才能通过。' +
+      '工作流设为「自动」时，上下文里只有名字与首句组成的菜单——判断这一轮确实属于其中一条之后，先调它读全文再照它执行。',
     parameters: toolSchema({
       name: { type: 'string', required: true, description: '工作流的名字（或 id）。' },
+      step: {
+        type: 'string',
+        description: '只取这一步的详情，传步骤号，例如 "P1.b"。不传 = 只要骨架正文。',
+      },
     }),
     output: {
       schema: {
         type: 'object',
         additionalProperties: false,
-        properties: { name: { type: 'string' }, kind: { type: 'string' }, body: { type: 'string' } },
+        properties: {
+          name: { type: 'string' },
+          kind: { type: 'string' },
+          body: { type: 'string' },
+          file: { type: 'string' },
+          step: { type: 'string' },
+          steps: { type: 'array', items: { type: 'string' } },
+          next: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: { id: { type: 'string' }, when: { type: 'string' } },
+              required: ['id'],
+            },
+          },
+          gate: { type: 'string' },
+          truncated: { type: 'boolean' },
+        },
         required: ['name', 'body'],
       },
-      render: (args, value) => [{ type: 'text', text: `## ${value.name}\n\n${value.body}` }],
+      render: (args, value) => {
+        const lines = [`## ${value.name}` + (typeof value.step === 'string' && value.step !== '' ? ` · 步骤 ${value.step}` : ''), '', value.body]
+        if (typeof value.step === 'string' && value.step !== '') {
+          const next = Array.isArray(value.next) ? value.next : []
+          const text =
+            next.length === 0
+              ? '无（这一步走完就结束）'
+              : next
+                  .map((edge) =>
+                    STEP_END_IDS.has(edge.id)
+                      ? '结束'
+                      : edge.when === ''
+                        ? edge.id
+                        : `${edge.id}（${edge.when}）`,
+                  )
+                  .join(' | ')
+          lines.push('', `下一步：${text}`)
+          if (typeof value.gate === 'string' && value.gate !== '') {
+            lines.push(`闸门：${value.gate === 'user' ? '这一步要等用户明确许可再往下' : value.gate}`)
+          }
+        }
+        if (Array.isArray(value.steps) && value.steps.length > 0) lines.push('', `可用步骤：${value.steps.join(' / ')}`)
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
     },
-    execute: async (args) => {
+    execute: async (args, exec) => {
       const wanted = typeof args?.name === 'string' ? args.name.trim() : ''
       if (wanted === '') throw new Error('要读哪一条工作流？传 name。')
+      const step = typeof args?.step === 'string' ? args.step.trim() : ''
       for (const kind of ['workflows', 'goals']) {
         const item = modes[kind].find((entry) => entry.name === wanted || entry.id === wanted)
-        if (item !== undefined) return { name: item.name, kind: kind === 'goals' ? 'goal' : 'workflow', body: item.body }
+        if (item === undefined) continue
+        const file = typeof item.file === 'string' ? item.file : ''
+        if (step === '') {
+          const raw = await readDetail(file)
+          return {
+            name: item.name,
+            kind: kind === 'goals' ? 'goal' : 'workflow',
+            body: item.body,
+            file,
+            steps: raw === '' ? [] : detailSteps(raw).map((entry) => entry.id),
+            truncated: false,
+          }
+        }
+        // Asked for one step: the whole point is not paying for the other steps.
+        if (file === '') throw new Error(`「${item.name}」没有详情文件，只有这一份正文，别传 step。`)
+        const raw = await readDetail(file)
+        if (raw === '') throw new Error(`「${item.name}」的详情文件 ${file} 不存在或为空。`)
+        const nodes = detailNodes(raw)
+        // Match by step id first, then by title substring (what sliceSection did),
+        // so "P1.b" and "版本号" both find `## P1.b 版本号`.
+        let index = nodes.findIndex((node) => node.id === step)
+        if (index < 0) index = nodes.findIndex((node) => node.title.includes(step))
+        if (index < 0) {
+          const known = nodes.map((node) => node.id).join(' / ')
+          throw new Error(`详情里没有步骤「${step}」。可用：${known || '（没有识别到 `##` 标题）'}`)
+        }
+        const node = nodes[index]
+        // 会话级进度：上一次读的步骤算「已完成」，这一次算「当前」。只覆盖一个
+        // 落点，所以跳步、回边、临时换分支都不会和「计划」打架——它不存计划。
+        const sid = sessionIdOf(exec?.agent)
+        if (sid !== '') {
+          const prev = stepStatus.get(sid)
+          const keep = prev && prev.workflowId === item.id && Array.isArray(prev.done) ? prev.done.slice() : []
+          if (
+            prev &&
+            prev.workflowId === item.id &&
+            typeof prev.stepId === 'string' &&
+            prev.stepId !== '' &&
+            prev.stepId !== node.id &&
+            keep.indexOf(prev.stepId) < 0
+          ) {
+            keep.push(prev.stepId)
+          }
+          stepStatus.set(sid, {
+            workflowId: item.id,
+            workflowName: item.name,
+            stepId: node.id,
+            title: node.title,
+            done: keep.slice(-30),
+            at: Date.now(),
+          })
+        }
+        const truncated = node.body.length > MAX_READ_CHARS
+        return {
+          name: item.name,
+          kind: kind === 'goals' ? 'goal' : 'workflow',
+          body: truncated ? `${node.body.slice(0, MAX_READ_CHARS)}\n…（已截断，全文共 ${node.body.length} 字）` : node.body,
+          file,
+          step: node.id,
+          steps: nodes.map((entry) => entry.id),
+          next: outgoingSteps(nodes, index),
+          gate: node.gate,
+          truncated,
+        }
       }
       throw new Error(`没有叫「${wanted}」的工作流或短期目标。`)
     },
@@ -2165,6 +2455,26 @@ export async function apply(ctx, config = {}) {
       if (body.length > MAX_MODE_BODY) {
         return Response.json({ ok: false, error: `正文过长（上限 ${MAX_MODE_BODY} 字符）` }, { status: 413 })
       }
+      // Optional tree details. `file` links the outline to one markdown file;
+      // `detail` writes that file's whole text in the same save, so the panel
+      // never needs a second round trip that could leave the two out of sync.
+      const file = typeof payload?.file === 'string' ? payload.file.trim() : ''
+      const detail = typeof payload?.detail === 'string' ? payload.detail : ''
+      if (file !== '' && !WORKFLOW_DETAIL_FILE.test(file)) {
+        return Response.json(
+          { ok: false, error: '详情文件名只能用字母、数字、点、下划线或横线，并以 .md 结尾' },
+          { status: 400 },
+        )
+      }
+      if (file !== '' && kind !== 'workflow') {
+        return Response.json({ ok: false, error: '只有工作流能带详情文件' }, { status: 400 })
+      }
+      if (detail.trim() !== '' && file === '') {
+        return Response.json({ ok: false, error: '写了详情正文就必须给文件名' }, { status: 400 })
+      }
+      if (detail.length > MAX_DETAIL_CHARS) {
+        return Response.json({ ok: false, error: `详情过长（上限 ${MAX_DETAIL_CHARS} 字符）` }, { status: 413 })
+      }
       const list = modeList(kind)
       const given = typeof payload?.id === 'string' ? payload.id : ''
       const now = new Date().toISOString()
@@ -2177,15 +2487,31 @@ export async function apply(ctx, config = {}) {
           )
         }
         id = `${kind === 'workflow' ? 'w' : 'g'}-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`
-        list.push({ id, name, body, createdAt: now, updatedAt: now })
+      } else if (!list.some((entry) => entry.id === given)) {
+        return Response.json({ ok: false, error: '找不到这一条' }, { status: 404 })
+      }
+      // Details first: a half-written save that keeps the old reference is
+      // harmless, while a reference to a missing file would silently lose steps.
+      if (detail.trim() !== '' && file !== '') {
+        try {
+          await mkdir(join(dir, WORKFLOW_DETAIL_DIR), { recursive: true })
+          await writeFile(join(dir, WORKFLOW_DETAIL_DIR, file), detail, 'utf8')
+        } catch (error) {
+          ctx.logger?.warn?.(`user-memory: workflow detail write failed ${file}: ${String(error)}`)
+          return Response.json({ ok: false, error: '详情写入失败，请查看日志' }, { status: 500 })
+        }
+      }
+      if (given === '') {
+        const entry = { id, name, body, createdAt: now, updatedAt: now }
+        if (file !== '') entry.file = file
+        list.push(entry)
       } else {
         const item = list.find((entry) => entry.id === given)
-        if (item === undefined) {
-          return Response.json({ ok: false, error: '找不到这一条' }, { status: 404 })
-        }
         item.name = name
         item.body = body
         item.updatedAt = now
+        if (file !== '') item.file = file
+        else delete item.file
       }
       try {
         await saveModes()
@@ -2194,6 +2520,31 @@ export async function apply(ctx, config = {}) {
         return Response.json({ ok: false, error: '写入失败，请查看日志' }, { status: 500 })
       }
       return Response.json(Object.assign(modesPayload(''), { id }))
+    }
+
+    // The panel edits a workflow's tree details in place, so it needs that
+    // file's text. Read-only; a workflow without a file simply answers empty.
+    if (action === 'modeDetail') {
+      const id = typeof payload?.id === 'string' ? payload.id : ''
+      const item = modes.workflows.find((entry) => entry.id === id)
+      if (item === undefined) {
+        return Response.json({ ok: false, error: '找不到这条工作流' }, { status: 404 })
+      }
+      const file = typeof item.file === 'string' ? item.file : ''
+      const text = await readDetail(file)
+      return Response.json({ ok: true, id, file, text, exists: text !== '' })
+    }
+
+    // 「这个会话走到哪一步了」——workflow_read 每次读一节就更新一次。只读，
+    // 不改 modes.json；换了工作流或没读过时返回 null，客户端据此不画 chip。
+    if (action === 'workflowStatus') {
+      const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : ''
+      const status = sessionId === '' ? undefined : stepStatus.get(sessionId)
+      const flow = sessionId === '' ? null : workflowFor(sessionId)
+      if (status === undefined || flow === null || flow.id !== status.workflowId) {
+        return Response.json({ ok: true, status: null })
+      }
+      return Response.json({ ok: true, status })
     }
 
     if (action === 'modeDelete') {

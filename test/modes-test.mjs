@@ -201,6 +201,168 @@ check('modes: workflow_read refuses an unknown name', readMissing !== null)
 await call({ action: 'modeDelete', kind: 'workflow', id: longFlow.id })
 await call({ action: 'sessionMode', sessionId: 'sess-a', kind: 'workflow', id: '' })
 
+// ---------- tree details: outline resident, steps fetched on demand ----------
+const savedTree = await call({
+  action: 'modeSave',
+  kind: 'workflow',
+  name: '插件维护',
+  body: '## P0 定性\n判据：这次改的是哪一类？\n- P0.a 面板（不影响注入）\n- P0.b 注入文本（缓存冷一次）',
+  file: 'plugin.md',
+  detail: '## P0.a 面板\n只动面板，不冷缓存。\n\n## P0.b 注入文本\n每个用户的缓存冷一次。\n\n## P1 版本号\n末位加一。',
+})
+const treeId = savedTree.id
+check(
+  'modes: a workflow keeps its detail file name',
+  savedTree.ok && savedTree.workflows.some((item) => item.id === treeId && item.file === 'plugin.md'),
+  savedTree.workflows,
+)
+const detailOnDisk = await readFile(join(dir, 'workflows', 'plugin.md'), 'utf8').catch(() => '')
+check('modes: the detail file lands under workflows/', detailOnDisk.includes('只动面板，不冷缓存'))
+
+await call({ action: 'sessionMode', sessionId: 'sess-a', kind: 'workflow', id: treeId })
+const injectedTree = sectionText(agentA, 'user-memory-workflow')
+check(
+  'modes: the prompt keeps the outline and only points at the details',
+  injectedTree.includes('P0.b 注入文本') &&
+    injectedTree.includes('plugin.md') &&
+    injectedTree.includes('不要一次把所有步骤读完') &&
+    !injectedTree.includes('只动面板，不冷缓存'),
+  injectedTree,
+)
+
+const treeRead = await autoRead.execute({ name: '插件维护' })
+check(
+  'modes: reading the outline lists the available steps',
+  treeRead.file === 'plugin.md' && treeRead.steps.join(',') === 'P0.a,P0.b,P1',
+  treeRead.steps,
+)
+const stepRead = await autoRead.execute({ name: '插件维护', step: 'P0.b' })
+check(
+  'modes: reading one step returns only that section',
+  stepRead.body.includes('每个用户的缓存冷一次') && !stepRead.body.includes('只动面板'),
+  stepRead.body,
+)
+let badStep = null
+try {
+  await autoRead.execute({ name: '插件维护', step: 'P9' })
+} catch (error) {
+  badStep = error
+}
+check('modes: an unknown step names the available ones', badStep !== null && String(badStep.message).includes('P0.a'))
+let noFileStep = null
+try {
+  await autoRead.execute({ name: '硬件模块验证（改）', step: 'P1' })
+} catch (error) {
+  noFileStep = error
+}
+check('modes: a workflow without details refuses step', noFileStep !== null && String(noFileStep.message).includes('没有详情文件'))
+
+// ---------- graph: next: / gate: --------------------------------------------
+const savedGraph = await call({
+  action: 'modeSave',
+  kind: 'workflow',
+  name: '带流程',
+  body: '按图走。',
+  file: 'graph.md',
+  detail:
+    '## 1a 单模块\n' +
+    'next: 1b（接线完） | 2a（跳过实拍）\n' +
+    'gate: user\n' +
+    '先讲清硬约束。\n\n' +
+    '## 1b 验证\n' +
+    'next: 2a\n' +
+    '回报数据。\n\n' +
+    '## 2a 出图\n' +
+    '正文里的 next: 不是元数据。\n\n' +
+    '## 2b 收尾\n' +
+    '结束。',
+})
+const graphId = savedGraph.id
+await call({ action: 'sessionMode', sessionId: 'sess-a', kind: 'workflow', id: graphId })
+const injectedGraph = sectionText(agentA, 'user-memory-workflow')
+check(
+  'modes: the prompt teaches 下一步 and 闸门',
+  injectedGraph.includes('下一步') && injectedGraph.includes('闸门') && injectedGraph.includes('不要一次把所有步骤读完'),
+  injectedGraph,
+)
+const firstRead = await autoRead.execute({ name: '带流程', step: '1a' })
+check(
+  'modes: a step returns its outgoing edges and its gate',
+  firstRead.step === '1a' &&
+    JSON.stringify(firstRead.next) === JSON.stringify([{ id: '1b', when: '接线完' }, { id: '2a', when: '跳过实拍' }]) &&
+    firstRead.gate === 'user',
+  JSON.stringify(firstRead),
+)
+check(
+  'modes: meta lines never leak into the step body',
+  firstRead.body.includes('先讲清硬约束') && !firstRead.body.includes('next:') && !firstRead.body.includes('gate:'),
+  firstRead.body,
+)
+const chainedRead = await autoRead.execute({ name: '带流程', step: '1b' })
+check('modes: an explicit next: wins over the plain chain', chainedRead.next.length === 1 && chainedRead.next[0].id === '2a', chainedRead.next)
+const implicitRead = await autoRead.execute({ name: '带流程', step: '2a' })
+check(
+  'modes: a step without next: falls through to the following section',
+  implicitRead.next.length === 1 && implicitRead.next[0].id === '2b' && implicitRead.body.includes('正文里的 next: 不是元数据'),
+  JSON.stringify(implicitRead),
+)
+const lastRead = await autoRead.execute({ name: '带流程', step: '2b' })
+check('modes: the last step has no next step', Array.isArray(lastRead.next) && lastRead.next.length === 0, lastRead.next)
+const plainRead = await autoRead.execute({ name: '插件维护', step: 'P0.a' })
+check(
+  'modes: two plain sections still chain by order',
+  plainRead.next.length === 1 && plainRead.next[0].id === 'P0.b' && plainRead.gate === '',
+  JSON.stringify(plainRead.next),
+)
+const renderedStep = autoRead.output.render({ name: '带流程' }, firstRead).map((block) => block.text).join('\n')
+check(
+  'modes: the rendered step names where it goes and that a gate waits',
+  renderedStep.includes('下一步：1b（接线完） | 2a（跳过实拍）') && renderedStep.includes('闸门：这一步要等用户明确许可再往下'),
+  renderedStep,
+)
+const brokenSave = await call({
+  action: 'modeSave',
+  kind: 'workflow',
+  name: '断链',
+  body: 'x',
+  file: 'broken.md',
+  detail: '## A 甲\nnext: 不存在的B\n正文。',
+})
+const brokenRead = await autoRead.execute({ name: '断链', step: 'A' })
+check(
+  'modes: an edge to a step that is not in the file is dropped',
+  brokenRead.next.length === 0,
+  brokenRead.next,
+)
+await call({ action: 'modeDelete', kind: 'workflow', id: brokenSave.id })
+await call({ action: 'modeDelete', kind: 'workflow', id: graphId })
+await call({ action: 'sessionMode', sessionId: 'sess-a', kind: 'workflow', id: treeId })
+
+const detailBack = await call({ action: 'modeDetail', id: treeId })
+check('modes: modeDetail reads the file back for the panel', detailBack.ok && detailBack.text.includes('只动面板'))
+
+const badFileName = await call({ action: 'modeSave', kind: 'workflow', name: 'x', body: 'y', file: '../escape.md', detail: 'z' })
+check('modes: a detail name may not escape the directory', badFileName.ok === false)
+const noFileName = await call({ action: 'modeSave', kind: 'workflow', name: 'x', body: 'y', detail: 'z' })
+check('modes: detail text without a file name is refused', noFileName.ok === false)
+const goalFile = await call({ action: 'modeSave', kind: 'goal', name: 'x', body: 'y', file: 'a.md', detail: 'z' })
+check('modes: only a workflow may carry details', goalFile.ok === false)
+
+const clearedFile = await call({ action: 'modeSave', kind: 'workflow', id: treeId, name: '插件维护', body: '只有骨架' })
+check(
+  'modes: clearing the file drops the field but keeps the file on disk',
+  clearedFile.ok &&
+    clearedFile.workflows.find((item) => item.id === treeId).file === undefined &&
+    (await readFile(join(dir, 'workflows', 'plugin.md'), 'utf8')).includes('只动面板'),
+)
+const rawModes = JSON.parse(await readFile(join(dir, 'modes.json'), 'utf8'))
+check(
+  'modes: an entry without details has no file key at all',
+  !Object.prototype.hasOwnProperty.call(rawModes.workflows.find((item) => item.id === flowId), 'file'),
+)
+await call({ action: 'modeDelete', kind: 'workflow', id: treeId })
+await call({ action: 'sessionMode', sessionId: 'sess-a', kind: 'workflow', id: '' })
+
 // ---------- deletion --------------------------------------------------------
 const removed = await call({ action: 'modeDelete', kind: 'workflow', id: flowId })
 check('modes: deleting a workflow clears it from the default', removed.ok && removed.defaultWorkflow === '' && removed.workflows.length === 0)

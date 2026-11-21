@@ -25,6 +25,9 @@ if (DEPS === undefined || DEPS === '' || !existsSync(DEPS)) {
 }
 
 const require = createRequire(join(DEPS, 'umem-ui-deps.cjs'))
+// client.js 里记忆海用 require('react-dom').createPortal 把浮层挂到 body；
+// 测试的 require 桩要能解析它，否则只会走到「退回原位渲染」那条降级路径。
+const ReactDOM = require('react-dom')
 let JSDOM
 try {
   ;({ JSDOM } = require('jsdom'))
@@ -56,6 +59,12 @@ globalThis.Event = w.Event
 globalThis.requestAnimationFrame = w.requestAnimationFrame.bind(w)
 globalThis.cancelAnimationFrame = w.cancelAnimationFrame.bind(w)
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
+// jsdom 不带 canvas 包：不 stub 的话 `getContext('2d')` 会往 stderr 打一条
+// "Not implemented"，看起来像测试失败。记忆海自己会判空降级，所以这里直接
+// 给它 null，噪声没有、断言也照旧。
+w.HTMLCanvasElement.prototype.getContext = function () {
+  return null
+}
 
 // React DOM must be imported only after the DOM globals above exist: imported
 // earlier it decides it is running without a document and never wires up
@@ -105,6 +114,8 @@ const tempReply = () => ({
 // The 工作流 / 短期目标 store, mirrored across the route boundary. Definitions
 // and picks live in one file on the host; the panel only authors definitions.
 let modeStore = { workflows: [], goals: [], defaultWorkflow: '', sessions: {} }
+// 详情文件的假磁盘：modeSave 的 detail 写进来，modeDetail 读出去。
+const detailStore = {}
 const modeReply = (sessionId = '') => {
   const pick = modeStore.sessions[sessionId] || {}
   const flow = modeStore.workflows.find((i) => i.id === (pick.workflow && pick.workflow !== '__none__' ? pick.workflow : modeStore.defaultWorkflow))
@@ -219,11 +230,26 @@ function route(payload) {
       const item = modeStore[payload.kind === 'goal' ? 'goals' : 'workflows'].find((i) => i.id === payload.id)
       item.name = payload.name
       item.body = payload.body
+      if (payload.file) item.file = payload.file
+      else delete item.file
     } else {
       const id = (payload.kind === 'goal' ? 'g' : 'w') + '-' + String(modeStore.workflows.length + modeStore.goals.length + 1)
-      modeStore[payload.kind === 'goal' ? 'goals' : 'workflows'].push({ id, name: payload.name, body: payload.body })
+      const item = { id, name: payload.name, body: payload.body }
+      if (payload.file) item.file = payload.file
+      modeStore[payload.kind === 'goal' ? 'goals' : 'workflows'].push(item)
     }
+    if (payload.file && typeof payload.detail === 'string') detailStore[payload.file] = payload.detail
     return modeReply('')
+  }
+  if (payload.action === 'workflowStatus') {
+    return payload.sessionId === 'sess-1'
+      ? { ok: true, status: { workflowId: 'w-hardware-module', workflowName: '硬件模块验证', stepId: 'P2', title: '验证', done: ['P1'], at: Date.now() } }
+      : { ok: true, status: null }
+  }
+  if (payload.action === 'modeDetail') {
+    const item = modeStore.workflows.find((i) => i.id === payload.id)
+    const file = item && typeof item.file === 'string' ? item.file : ''
+    return { ok: true, id: payload.id, file: file, text: detailStore[file] || '', exists: Boolean(detailStore[file]) }
   }
   if (payload.action === 'modeDefault') {
     modeStore.defaultWorkflow = payload.id
@@ -325,6 +351,7 @@ await import(pathToFileURL(CLIENT).href)
 
 const definition = captured.factory((id) => {
   if (id === 'react') return React
+  if (id === 'react-dom') return ReactDOM
   throw new Error('unexpected require: ' + id)
 })
 const registered = []
@@ -351,6 +378,11 @@ const flush = async (fn) => {
 const click = async (el) => {
   check('  (click target exists)', Boolean(el))
   await flush(() => { el.click() })
+}
+// SVG 节点没有 .click()，只能自己派一个冒泡的 click 事件。
+const tap = async (el) => {
+  check('  (click target exists)', Boolean(el))
+  await flush(() => { el.dispatchEvent(new w.MouseEvent('click', { bubbles: true })) })
 }
 // The tab label carries the pending badge, so match on the leading text.
 const buttonByText = (text) =>
@@ -571,15 +603,20 @@ check('panel: a panel-driven state drops the config wording', !text().includes('
 // ---------- 9. the 临时记忆 tab ----------
 // It must sit before 待确认 (the pending tab is found by position), show the
 // store the host reports, and route every action through the host.
-const TAB_LABELS = ['必须遵守', '行为设定', '用户画像', '可选遵守', '变更日志', '临时记忆', '工作流 / 目标', '待确认']
+// 0.9.1：工作流与短期目标各占一个分页，顺序是 … 临时记忆 / 工作流 / 短期目标 / 待确认。
+const TAB_LABELS = ['必须遵守', '行为设定', '用户画像', '可选遵守', '变更日志', '临时记忆', '工作流', '短期目标', '待确认']
 const tabButtons = () =>
   [...container.querySelectorAll('button')].filter((b) =>
     TAB_LABELS.some((t) => b.textContent.trim().startsWith(t)),
   )
 const tabIndex = (label) => tabButtons().findIndex((b) => b.textContent.trim().startsWith(label))
 check(
-  'panel: the 临时记忆 tab is a tab of its own, and 待确认 stays last',
-  tabIndex('临时记忆') >= 0 && tabIndex('临时记忆') < tabIndex('待确认') && tabIndex('工作流 / 目标') < tabIndex('待确认') && tabButtons().length === TAB_LABELS.length,
+  'panel: 工作流 and 短期目标 are two tabs of their own, and 待确认 stays last',
+  tabIndex('临时记忆') >= 0 &&
+    tabIndex('临时记忆') < tabIndex('工作流') &&
+    tabIndex('工作流') < tabIndex('短期目标') &&
+    tabIndex('短期目标') < tabIndex('待确认') &&
+    tabButtons().length === TAB_LABELS.length,
   tabButtons().map((b) => b.textContent.trim()).join(' / '),
 )
 
@@ -669,12 +706,29 @@ check(
   sent.some((p) => p.action === 'tempDelete' && p.id === '9') && text().includes('连归档一起'),
 )
 
-// ---------- 10. the 工作流 / 短期目标 tab ----------
-await click(buttonByText('工作流 / 目标'))
+// ---------- 10. the 工作流 tab and the 短期目标 tab ----------
+// 0.9.1：一页拆两页。两套正文都是长文本，合在一页时工作流一多就把目标挤到几屏
+// 之外；存储仍是同一个 modes.json，两个分页只是同一份数据的两个视图。
+await click(buttonByText('工作流'))
 check(
-  'panel: the modes tab explains that an empty list changes nothing',
-  text().includes('还没有。点下面的按钮写第一条；不写就什么都不影响。') && text().includes('没有默认，不选就完全不加'),
+  'panel: the 工作流 tab explains that an empty list changes nothing',
+  text().includes('还没有。点下面的按钮写第一条；不写就什么都不影响。') && text().includes('可设一个默认'),
+  text().slice(0, 240),
 )
+check(
+  'panel: the 工作流 tab holds no goal-only controls or wording',
+  buttonByText('＋ 新建短期目标') === undefined && !text().includes('没有默认，不选就完全不加'),
+)
+
+await click(buttonByText('短期目标'))
+check(
+  'panel: the 短期目标 tab is a page of its own, with its own explanation',
+  text().includes('没有默认，不选就完全不加') &&
+    buttonByText('＋ 新建短期目标') !== undefined &&
+    buttonByText('＋ 新建工作流') === undefined,
+  text().slice(0, 240),
+)
+await click(buttonByText('工作流'))
 
 await click(buttonByText('＋ 新建工作流'))
 check('panel: 新建工作流 opens an empty authoring form', container.querySelector('.umem-input') !== null && container.querySelector('.umem-bigt') !== null)
@@ -698,6 +752,13 @@ check(
 )
 check('panel: the default is announced and badged', text().includes('设为默认工作流') && text().includes('默认'))
 
+// 目标是另一个分页：两边的列表不互相串，按钮也各在各的页上。
+await click(buttonByText('短期目标'))
+check(
+  'panel: the 短期目标 tab lists no workflows',
+  !text().includes('硬件模块验证') && buttonByText('＋ 新建短期目标') !== undefined,
+)
+
 await click(buttonByText('＋ 新建短期目标'))
 await textType(container.querySelector('.umem-input'), '光电赛 A 题')
 await type(container.querySelector('.umem-bigt'), '本届光电设计大赛 A 题，宿舍条件验证。')
@@ -706,6 +767,193 @@ check(
   'panel: a goal goes to modeSave with kind=goal',
   sent.some((p) => p.action === 'modeSave' && p.kind === 'goal' && p.name === '光电赛 A 题'),
 )
+check(
+  'panel: the saved goal stays on its own tab, with no 设为默认',
+  text().includes('光电赛 A 题') && !text().includes('硬件模块验证') && buttonByText('设为默认') === undefined,
+)
+
+await click(buttonByText('工作流'))
+check(
+  'panel: the goal does not leak back into the 工作流 tab',
+  text().includes('硬件模块验证') && !text().includes('光电赛 A 题'),
+)
+
+// 树状详情：一条工作流可以只常驻骨架，步骤正文放在另一个文件里，走到才读。
+check(
+  'panel: a workflow card renders its outline as a tree',
+  container.querySelector('.umem-tree') !== null && container.querySelector('.umem-trow') !== null,
+)
+await click(buttonByText('＋ 新建工作流'))
+await textType(container.querySelector('.umem-input'), '插件维护')
+await type(container.querySelector('.umem-bigt'), '## P0 定性\n- P0.a 面板')
+const formInputs = container.querySelectorAll('.umem-input')
+check('panel: a workflow form offers a detail file name', formInputs.length >= 2, String(formInputs.length))
+await textType(formInputs[1], 'plugin.md')
+const formAreas = container.querySelectorAll('.umem-bigt')
+check('panel: naming the file reveals the detail editor', formAreas.length >= 2, String(formAreas.length))
+await type(formAreas[1], '## P0.a 面板\n只动面板，不冷缓存。')
+await click(buttonByText('保存'))
+check(
+  'panel: the detail text rides along in the same save',
+  sent.some((p) => p.action === 'modeSave' && p.file === 'plugin.md' && String(p.detail).includes('只动面板')),
+  JSON.stringify(sent.filter((p) => p.action === 'modeSave' && p.file)),
+)
+check('panel: a workflow with details is badged', text().includes('树状详情'))
+
+// ---------- 10.2 步骤图（本地未发布） ----------
+// 详情文本是唯一真相：每个 ## 节画成一个节点，点节点就在下面改这一节。
+await click(buttonByText('＋ 新建工作流'))
+await textType(container.querySelector('.umem-input'), '步骤图')
+await type(container.querySelector('.umem-bigt'), '骨架')
+const graphInputs = container.querySelectorAll('.umem-input')
+await textType(graphInputs[1], 'graph.md')
+const graphAreas = container.querySelectorAll('.umem-bigt')
+await type(
+  graphAreas[1],
+  '## 1a 单模块\nnext: 1b（接线完） | 2a（跳过实拍）\ngate: user\n先讲清硬约束。\n\n## 1b 验证\n回报数据。\n\n## 2a 出图\n看图。',
+)
+const graphNodes = container.querySelectorAll('.umem-gnode')
+check('panel: every step is drawn as a node', graphNodes.length === 3, String(graphNodes.length))
+check('panel: a gate is marked on the node', text().includes('闸'), text().includes('闸') ? 'ok' : 'missing')
+await tap(graphNodes[0])
+const stepArea = container.querySelector('.umem-stepedit textarea')
+check(
+  'panel: picking a node opens its body',
+  stepArea !== null && stepArea.value.includes('先讲清硬约束'),
+  stepArea === null ? 'no editor' : stepArea.value,
+)
+await type(stepArea, '先讲清硬约束，再动手。')
+const liveDetail = container.querySelectorAll('.umem-bigt')[1]
+check(
+  'panel: editing a step rewrites the detail text',
+  liveDetail.value.includes('先讲清硬约束，再动手。') && liveDetail.value.includes('next: 1b'),
+  liveDetail.value,
+)
+// 加减步骤：图是文本的投影，两个按钮改的都是同一份 detail 文本。
+await click(buttonByText('加一步'))
+check(
+  'panel: 加一步 inserts a new section after the picked one',
+  container.querySelectorAll('.umem-gnode').length === 4 && container.querySelectorAll('.umem-bigt')[1].value.includes('## N4 新步骤'),
+  String(container.querySelectorAll('.umem-gnode').length),
+)
+const addedArea = container.querySelector('.umem-stepedit textarea')
+check(
+  'panel: the brand-new step opens in the editor',
+  addedArea !== null && container.querySelector('.umem-stepedit').textContent.includes('步骤 N4'),
+  addedArea === null ? 'no editor' : 'ok',
+)
+await click(buttonByText('删这一步'))
+check(
+  'panel: 删这一步 takes the section out and puts the graph back',
+  container.querySelectorAll('.umem-gnode').length === 3 && !container.querySelectorAll('.umem-bigt')[1].value.includes('## N4'),
+  String(container.querySelectorAll('.umem-gnode').length),
+)
+await tap(container.querySelectorAll('.umem-gnode')[0])
+const stepInputs = container.querySelectorAll('.umem-stepedit .umem-input')
+await textType(stepInputs[0], '1b | 2a')
+check(
+  'panel: an unlabelled branch edge is flagged',
+  container.querySelectorAll('.umem-gedge[data-warn="1"]').length >= 1 && text().includes('留空的分支模型只能猜'),
+  String(container.querySelectorAll('.umem-gedge[data-warn="1"]').length),
+)
+await textType(stepInputs[0], '2a（用户说可以出图）')
+check(
+  'panel: editing the next field rewrites the next line only',
+  liveDetail.value.includes('next: 2a（用户说可以出图）') && liveDetail.value.includes('gate: user'),
+  liveDetail.value,
+)
+// 分叉：加分叉新建一节并接成又一条出边；连过去把已有步骤接成另一条出边。
+await tap(container.querySelectorAll('.umem-gnode')[0])
+await click(buttonByText('加分叉'))
+check(
+  'panel: 加分叉 adds a parallel step and keeps the old next',
+  container.querySelectorAll('.umem-gnode').length === 4 &&
+    container.querySelectorAll('.umem-bigt')[1].value.includes('next: 2a（用户说可以出图） | N4'),
+  container.querySelectorAll('.umem-bigt')[1].value,
+)
+check(
+  'panel: the new branch opens in the editor',
+  container.querySelector('.umem-stepedit').textContent.includes('步骤 N4'),
+)
+await tap(container.querySelectorAll('.umem-gnode')[0])
+const linkSelect = container.querySelector('.umem-stepedit select')
+await flush(() => {
+  linkSelect.value = '1b'
+  linkSelect.dispatchEvent(new w.Event('change', { bubbles: true }))
+})
+await click(buttonByText('连过去'))
+check(
+  'panel: 连过去 wires an existing step as another edge',
+  container.querySelectorAll('.umem-bigt')[1].value.includes('| 1b'),
+  container.querySelectorAll('.umem-bigt')[1].value,
+)
+await tap(container.querySelectorAll('.umem-gnode')[3])
+await click(buttonByText('删这一步'))
+await tap(container.querySelectorAll('.umem-gnode')[0])
+await textType(container.querySelectorAll('.umem-stepedit .umem-input')[0], '2a（用户说可以出图）')
+check(
+  'panel: the branch test leaves three nodes and one edge',
+  container.querySelectorAll('.umem-gnode').length === 3 &&
+    container.querySelectorAll('.umem-bigt')[1].value.includes('next: 2a（用户说可以出图）') &&
+    !container.querySelectorAll('.umem-bigt')[1].value.includes('N4'),
+  container.querySelectorAll('.umem-bigt')[1].value,
+)
+// 连线也能点：改条件、换终点、整条删掉，落点都是源节点那一行 next:。
+const edgeHit = container.querySelectorAll('.umem-gedgehit')[0]
+check('panel: an edge has a click target', edgeHit !== undefined)
+await tap(edgeHit)
+const edgeBadge = container.querySelector('.umem-stepedit')
+check(
+  'panel: clicking an edge opens the edge editor',
+  edgeBadge !== null && edgeBadge.textContent.includes('连线 1a → 2a'),
+  edgeBadge === null ? 'no editor' : edgeBadge.textContent,
+)
+const edgeInput = container.querySelector('.umem-stepedit input')
+await textType(edgeInput, '用户说可以出图，先出图')
+check(
+  'panel: the edge condition rewrites the source next line',
+  container.querySelectorAll('.umem-bigt')[1].value.includes('next: 2a（用户说可以出图，先出图）'),
+  container.querySelectorAll('.umem-bigt')[1].value,
+)
+const edgeSelect = container.querySelector('.umem-stepedit select')
+await flush(() => {
+  edgeSelect.value = '1b'
+  edgeSelect.dispatchEvent(new w.Event('change', { bubbles: true }))
+})
+check(
+  'panel: the edge target can be swapped',
+  container.querySelectorAll('.umem-bigt')[1].value.includes('next: 1b') &&
+    container.querySelector('.umem-stepedit').textContent.includes('连线 1a → 1b'),
+  container.querySelectorAll('.umem-bigt')[1].value,
+)
+const edgeCount = container.querySelectorAll('.umem-gedgehit').length
+await click(buttonByText('删掉这条'))
+check(
+  'panel: deleting the last edge writes it as an end',
+  container.querySelectorAll('.umem-gedgehit').length === edgeCount - 1 &&
+    container.querySelectorAll('.umem-bigt')[1].value.includes('next: -'),
+  container.querySelectorAll('.umem-bigt')[1].value,
+)
+await tap(container.querySelectorAll('.umem-gnode')[0])
+await textType(container.querySelectorAll('.umem-stepedit .umem-input')[0], '2a（用户说可以出图）')
+await click(buttonByText('保存'))
+const graphSave = sent.filter((p) => p.action === 'modeSave' && p.file === 'graph.md').slice(-1)[0]
+check(
+  'panel: the step edits ride along in the save',
+  Boolean(graphSave) && graphSave.detail.includes('先讲清硬约束，再动手。') && graphSave.detail.includes('next: 2a（用户说可以出图）'),
+  JSON.stringify(graphSave),
+)
+const flowCard = () => [...container.querySelectorAll('.umem-card')].find((card) => card.textContent.includes('步骤图'))
+const flowButton = flowCard() ? [...flowCard().querySelectorAll('button')].find((btn) => btn.textContent === '看流程') : undefined
+check('panel: a stored workflow offers 看流程', flowButton !== undefined)
+await click(flowButton)
+check(
+  'panel: 看流程 draws the graph on the card',
+  flowCard().querySelectorAll('.umem-gnode').length === 3,
+  String(flowCard().querySelectorAll('.umem-gnode').length),
+)
+await click([...flowCard().querySelectorAll('button')].find((btn) => btn.textContent === '收起流程'))
+check('panel: 收起流程 puts it away', flowCard().querySelectorAll('.umem-gnode').length === 0)
 
 // ---------- 10.5 the entry editor (0.8.2) ----------
 // A file is no longer one big textarea: every 条 is its own card, so the panel can
@@ -790,6 +1038,10 @@ await click(buttonByText('简洁'))
 check(
   'panel: the 简洁 preset hides 日志 and the working-set tab',
   buttonByText('日志') === undefined && buttonByText('临时记忆') === undefined,
+)
+check(
+  'panel: the 简洁 preset hides 工作流 and 短期目标 too',
+  buttonByText('工作流') === undefined && buttonByText('短期目标') === undefined,
 )
 check('panel: 设置 stays reachable after hiding things', buttonByText('设置') !== undefined)
 check(
@@ -913,6 +1165,132 @@ check(
   JSON.stringify(sent.filter((p) => p.action === 'sessionMode')),
 )
 
+// 收起 chip：菜单最后一项写进面板设置，chip 自己立刻消失；设置页里能再打开。
+const hideOption = [...chipSelect.options].find((o) => o.textContent.includes('隐藏这个按钮'))
+check('panel: the chip menu offers hiding itself', hideOption !== undefined)
+if (hideOption) {
+  await flush(() => {
+    const setter = Object.getOwnPropertyDescriptor(w.HTMLSelectElement.prototype, 'value').set
+    setter.call(chipSelect, hideOption.value)
+    chipSelect.dispatchEvent(new w.Event('change', { bubbles: true }))
+  })
+  const stored = JSON.parse(w.localStorage.getItem('dsh-user-memory:ui') || '{}')
+  check(
+    'panel: hiding the chip is remembered in the panel settings',
+    Array.isArray(stored.chips) && stored.chips.includes('workflow'),
+    JSON.stringify(stored.chips),
+  )
+  check('panel: the hidden chip renders nothing', chipHost.textContent.trim() === '', chipHost.textContent)
+}
+
+// 第三个 chip：宿主记下的当前步骤，带已完成列表（悬停标题里）。
+const stepEntry = registered.find((r) => r.def.id === 'user-memory-step')
+check('client: registers a current-step chip in the composer', Boolean(stepEntry))
+if (stepEntry) {
+  const stepHost = document.createElement('div')
+  document.body.appendChild(stepHost)
+  const stepRoot = createRoot(stepHost)
+  await flush(() => {
+    stepRoot.render(React.createElement(stepEntry.comp, { sessionId: 'sess-1' }))
+  })
+  await flush(() => {})
+  check(
+    'panel: the step chip shows the step the host recorded',
+    stepHost.textContent.includes('步骤') && stepHost.textContent.includes('P2'),
+    stepHost.textContent,
+  )
+  const tip = stepHost.querySelector('.umem-chip')?.getAttribute('title') || ''
+  check('panel: the step chip lists completed steps in its tooltip', tip.includes('已完成：P1'), tip)
+}
+
+// ---------- 0.9.0-local.7: 记忆海 ----------
+// 全屏只读浮层。jsdom 没装 canvas 包，`getContext('2d')` 返回 null，所以这里
+// 只断言浮层、计数与图例；星点本身在真浏览器里看。
+const seaButton = buttonByText('记忆海')
+check('panel: the header offers 记忆海', seaButton !== undefined)
+if (seaButton) {
+  await click(seaButton)
+  // 浮层走 portal 挂到 document.body，不在 panel 的 container 里。
+  const sea = document.querySelector('.umem-sea')
+  check('panel: 记忆海 opens as a full-screen overlay', sea !== null)
+  check(
+    'panel: the overlay is portalled out of the panel root (no header overlap)',
+    sea !== null && sea.parentElement === document.body,
+    sea ? String(sea.parentElement && sea.parentElement.tagName) : 'MISSING',
+  )
+  check(
+    'panel: the fixture entries become stars',
+    sea !== null && Number(sea.getAttribute('data-points')) >= 2,
+    sea ? sea.getAttribute('data-points') : 'MISSING',
+  )
+  check(
+    'panel: the overlay says it never enters the context',
+    (document.querySelector('.umem-seasub') || {}).textContent.includes('不进上下文'),
+    (document.querySelector('.umem-seasub') || {}).textContent || 'MISSING',
+  )
+  check(
+    'panel: every memory file gets a legend chip',
+    document.querySelectorAll('.umem-seachip').length >= 1,
+    document.querySelectorAll('.umem-seachip').length,
+  )
+  // 工作流步骤也进海：图例里应出现「工作流」，且步骤读回来后星数比只有记忆时多。
+  await flush(() => {})
+  const seaChips = Array.from(document.querySelectorAll('.umem-seachip')).map((el) => el.textContent)
+  check(
+    'panel: workflow steps join the sea with their own chip',
+    seaChips.some((label) => label.startsWith('工作流')),
+    seaChips.join(' / '),
+  )
+  // 同一条工作流的步骤之间要有结构边（上一步 → 下一步），而不是只靠关键词。
+  check(
+    'panel: steps of one workflow are chained to each other',
+    sea !== null && Number(sea.getAttribute('data-flow-edges')) >= 2,
+    sea ? sea.getAttribute('data-flow-edges') : 'MISSING',
+  )
+  // 图例点「工作流」= 写回面板设置，不是只藏这一场。
+  const wfChip = Array.from(document.querySelectorAll('.umem-seachip')).find((el) => el.textContent.startsWith('工作流'))
+  if (wfChip) await click(wfChip)
+  check(
+    'panel: hiding 工作流 from the legend lands in the panel settings',
+    (w.localStorage.getItem('dsh-user-memory:ui') || '').includes('"seaHidden":["工作流"]'),
+    String(w.localStorage.getItem('dsh-user-memory:ui')),
+  )
+  const seaClose = document.querySelector('.umem-seaclose')
+  check('panel: the overlay has its own close button', seaClose !== null)
+  if (seaClose) await click(seaClose)
+  check('panel: closing the sea removes the overlay', document.querySelector('.umem-sea') === null)
+  // 设置页里能原样打开：两个勾选框都在，取消勾选后重开面板仍是关的。
+  await click(buttonByText('设置'))
+  // 每次重新查：点击会触发重渲染，拿旧节点点第二次可能已经不在文档里了。
+  const seaSwitch = (text) =>
+    Array.from(document.querySelectorAll('.umem-label')).find((el) => el.textContent.includes(text))
+  const clickSeaSwitch = async (text) => {
+    const box = seaSwitch(text)
+    const input = box && box.querySelector('input')
+    if (input) await click(input)
+  }
+  const wfBox = seaSwitch('记忆海里显示工作流')
+  check('panel: 设置 owns a 记忆海 section with both switches', Boolean(wfBox) && Boolean(seaSwitch('记忆海里显示目标')))
+  check(
+    'panel: the 工作流 switch reflects the legend choice',
+    Boolean(wfBox && wfBox.querySelector('input') && wfBox.querySelector('input').checked === false),
+  )
+  await clickSeaSwitch('记忆海里显示目标')
+  check(
+    'panel: turning 目标 off is remembered too',
+    (w.localStorage.getItem('dsh-user-memory:ui') || '').includes('"目标"'),
+    String(w.localStorage.getItem('dsh-user-memory:ui')),
+  )
+  // 复原：把两个开关都打开，免得影响后面的重开测试。
+  await clickSeaSwitch('记忆海里显示目标')
+  await clickSeaSwitch('记忆海里显示工作流')
+  check(
+    'panel: both switches go back to visible',
+    !(w.localStorage.getItem('dsh-user-memory:ui') || '').includes('"seaHidden":["'),
+    String(w.localStorage.getItem('dsh-user-memory:ui')),
+  )
+}
+
 // ---------- reopen: the last tab survives a re-mount ----------
 // The panel is closed and opened again constantly; coming back to 必须遵守 every
 // time is what the 临时记忆 default exists to fix. Clicking a plain file tab
@@ -934,6 +1312,32 @@ check(
   (container.querySelector('.umem-hintbar') || {}).textContent || 'MISSING',
 )
 w.localStorage.removeItem('dsh-user-memory:active-tab')
+
+// 0.9.1 迁移：拆分之前 `__modes__` 既是「打开的分页」也是「隐藏项」。旧 profile
+// 里这两种写法都还留着，哪一个都不能把用户卡住——打开的分页要落到工作流，隐藏项
+// 要把两个新分页一起藏起来（所以旧 profile 升级后面板外观不变）。
+w.localStorage.setItem('dsh-user-memory:active-tab', '__modes__')
+await flush(() => { root.unmount() })
+container.innerHTML = ''
+root = createRoot(container)
+await flush(() => { root.render(React.createElement(Panel)) })
+check(
+  'panel: a legacy __modes__ tab opens 工作流, not the default tab',
+  ((container.querySelector('.umem-hintbar') || {}).textContent || '').includes('多套「AI 该怎么干活」的做法'),
+  (container.querySelector('.umem-hintbar') || {}).textContent || 'MISSING',
+)
+
+w.localStorage.setItem('dsh-user-memory:active-tab', '__goal__')
+w.localStorage.setItem('dsh-user-memory:ui', JSON.stringify({ hidden: ['__modes__'], preset: 'custom', dot: true }))
+await flush(() => { root.unmount() })
+container.innerHTML = ''
+root = createRoot(container)
+await flush(() => { root.render(React.createElement(Panel)) })
+check(
+  'panel: a legacy __modes__ hidden entry hides both new tabs',
+  buttonByText('工作流') === undefined && buttonByText('短期目标') === undefined,
+  [...container.querySelectorAll('button')].map((b) => b.textContent.trim()).slice(0, 12).join(' / '),
+)
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)
 process.exit(failures === 0 ? 0 : 1)
