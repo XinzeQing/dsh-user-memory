@@ -1,4 +1,4 @@
-// Browser half of dsh-user-memory: the sidebar entry and the 多功能记忆 panel.
+// Browser half of dsh-user-memory: the sidebar entry and the 多级记忆 panel.
 // Also the two session chips beside the composer (工作流 / 短期目标), which is why
 // this half also registers into `conversation.input.left`.
 window.__ModuleLoader__.load({
@@ -173,6 +173,11 @@ window.__ModuleLoader__.load({
       { file: 'agent.md', title: '行为设定', hint: 'AI 面对用户时的做事方式' },
       { file: 'profile.md', title: '用户画像', hint: '关于用户的背景，用来调整 AI 的表达' },
       { file: 'rules-should.md', title: '可选遵守', hint: '酌情执行，优先级低于上面' },
+      {
+        file: 'host-env.md',
+        title: '本机环境',
+        hint: '这台机器已经配置了什么：事实一句注入，详情不进上下文，AI 需要时按 id 自己读',
+      },
       { file: 'log.md', title: '变更日志', hint: '只给用户自己记账，不注入' },
     ];
 
@@ -183,7 +188,7 @@ window.__ModuleLoader__.load({
       {
         file: TEMP_KEY,
         title: '临时记忆',
-        hint: '跨对话交接、阶段目标、等待项。只在用户要求时写入；标成完成后立刻从注入里消失（数据留在归档里，可恢复）',
+        hint: '跨会话交接、等待项；会话内目标请用「短期目标」。只在用户要求时写入；标成完成后立刻从注入里消失（数据留在归档里，可恢复）',
       },
       { file: WORKFLOW_KEY, title: '工作流', hint: '多套「AI 该怎么干活」的做法，可设一个默认；会话里用输入框上方的小按钮选' },
       { file: GOAL_KEY, title: '短期目标', hint: '这个会话要完成什么；没有默认，不选就完全不注入' },
@@ -1339,7 +1344,15 @@ window.__ModuleLoader__.load({
       const autoPick = kind === 'workflow' && data?.autoWorkflow === true;
       // "跟随默认" is shown as the default's own name, because that is what the
       // model will actually receive; an explicit none reads as "不用".
-      const shown = autoPick ? '自动' : currentName !== '' ? currentName : kind === 'workflow' ? '不用' : '不选';
+      const shown = autoPick
+        ? '自动'
+        : currentName !== ''
+          ? kind === 'goal' && selected.goalDone
+            ? currentName + '（已完成）'
+            : currentName
+          : kind === 'workflow'
+            ? '不用'
+            : '不选';
 
       const items = [];
       if (kind === 'workflow') {
@@ -1350,6 +1363,8 @@ window.__ModuleLoader__.load({
         items.push({ id: NONE_PICK, label: '不选（不加目标）' });
       }
       for (const item of kind === 'goal' ? data?.goals ?? [] : data?.workflows ?? []) {
+        // 已完成的目标不进 chip：它们留在面板「已完成」里，可随时恢复。
+        if (kind === 'goal' && item.status === 'done') continue;
         items.push({ id: item.id, label: item.name });
       }
       items.push({ id: HIDE_CHIP, label: '隐藏这个按钮（面板设置里可以再打开）' });
@@ -1421,6 +1436,7 @@ window.__ModuleLoader__.load({
     // 颜色压得比记忆暗一档，免得整片海五颜六色。
     const SEA_WORKFLOW = { file: '__workflow__', label: '工作流', color: '#7fb3c8' };
     const SEA_GOAL = { file: '__goal__', label: '目标', color: '#a99bd0' };
+    const SEA_SKILL = { file: '__skill__', label: '技能', color: '#d8b26a' };
     const SEA_MAX_POINTS = 1500;
     const SEA_MAX_EDGES = 2400;
 
@@ -1493,7 +1509,7 @@ window.__ModuleLoader__.load({
       return steps;
     }
 
-    function buildSeaPoints(docs, temps, flows, goals) {
+    function buildSeaPoints(docs, temps, flows, goals, skills) {
       const points = [];
       const centers = SEA_FILES.map(function (meta, index) {
         const angle = (index / SEA_FILES.length) * Math.PI * 2 + 0.4;
@@ -1586,6 +1602,21 @@ window.__ModuleLoader__.load({
         if (!goal) return;
         add(SEA_GOAL, goalCenter, 'goal#' + gi, String(goal.name || '') + (goal.body ? '\n' + goal.body : ''), '短期目标', 'goal');
       });
+      // 技能：宿主暴露的能力目录。单独摆一小团，不参与关键词连边——技能描述
+      // 天然和一堆记忆共享词，连起来会把整片海糊住。
+      const skillList = Array.isArray(skills) ? skills : [];
+      const skillCenter = { x: 0, y: -300, z: 0 };
+      skillList.forEach(function (skill, si) {
+        if (!skill) return;
+        add(
+          SEA_SKILL,
+          skillCenter,
+          'skill#' + si,
+          String(skill.name || '') + (skill.description ? '\n' + skill.description : ''),
+          '技能',
+          'skill',
+        );
+      });
       if (points.length > SEA_MAX_POINTS) points.length = SEA_MAX_POINTS;
       return points;
     }
@@ -1621,9 +1652,18 @@ window.__ModuleLoader__.load({
         const parts = key.split(':');
         const i = Number(parts[0]);
         const j = Number(parts[1]);
-        // 工作流 / 短期目标是结构化的东西：只连自己链条上的下一步，
+        // 工作流 / 短期目标 / 技能是结构化的东西：只连自己链条上的下一步，
         // 不再按关键词跟别的记忆连——否则「上一步」和「另一条记忆」会混成一片。
-        if (points[i].kind === 'flow' || points[i].kind === 'goal' || points[j].kind === 'flow' || points[j].kind === 'goal') return;
+        if (
+          points[i].kind === 'flow' ||
+          points[i].kind === 'goal' ||
+          points[i].kind === 'skill' ||
+          points[j].kind === 'flow' ||
+          points[j].kind === 'goal' ||
+          points[j].kind === 'skill'
+        ) {
+          return;
+        }
         const size = Math.sqrt(points[i].tokens.size * points[j].tokens.size);
         const score = size > 0 ? count / size : 0;
         // 0.15 是参考项目的默认值：53 条真实记忆大约连出 17 条线，
@@ -1664,6 +1704,7 @@ window.__ModuleLoader__.load({
       const goals = Array.isArray(props.goals) ? props.goals : [];
       const [temps, setTemps] = useState([]);
       const [stepsByFlow, setStepsByFlow] = useState({});
+      const [skills, setSkills] = useState([]);
       const [selected, setSelected] = useState('');
       const [hidden, setHidden] = useState({});
       const [noCanvas, setNoCanvas] = useState(false);
@@ -1691,8 +1732,8 @@ window.__ModuleLoader__.load({
           const steps = stepsByFlow[flow.id];
           return steps ? Object.assign({}, flow, { steps: steps }) : flow;
         });
-        return buildSeaPoints(docs, temps, withSteps, goals);
-      }, [docs, temps, flows, stepsByFlow, goals]);
+        return buildSeaPoints(docs, temps, withSteps, goals, skills);
+      }, [docs, temps, flows, stepsByFlow, goals, skills]);
       const edges = useMemo(function () {
         return seaEdges(points);
       }, [points]);
@@ -1709,6 +1750,24 @@ window.__ModuleLoader__.load({
           })
           .catch(function () {
             // 没有临时记忆（或宿主旧版没有这个接口）不影响看长期记忆。
+          });
+        return function () {
+          alive = false;
+        };
+      }, []);
+
+      // 技能目录来自宿主，和记忆文件无关；拿不到就不画这一簇。
+      useEffect(function () {
+        let alive = true;
+        call('skills')
+          .then(function (data) {
+            if (!alive || !data || data.ok !== true) return;
+            setSkills((data.items || []).filter(function (item) {
+              return item && item.name;
+            }));
+          })
+          .catch(function () {
+            // 宿主旧版没有这个接口，或者 skills 服务不可用：安静跳过。
           });
         return function () {
           alive = false;
@@ -2055,7 +2114,8 @@ window.__ModuleLoader__.load({
       });
       const legend = SEA_FILES.concat(temps.length ? [SEA_TEMP] : [])
         .concat(flows.length ? [SEA_WORKFLOW] : [])
-        .concat(goals.length ? [SEA_GOAL] : []);
+        .concat(goals.length ? [SEA_GOAL] : [])
+        .concat(skills.length ? [SEA_SKILL] : []);
 
       return h(
         'div',
@@ -2698,6 +2758,41 @@ window.__ModuleLoader__.load({
         [modeForm],
       );
 
+      // 完成 / 恢复一条短期目标：不删正文，只改 status；完成的即使被选中也不注入。
+      const modeFinish = useCallback(async function (kind, item) {
+        const done = item.status !== 'done';
+        setModeBusy('finish:' + item.id);
+        setMessage(null);
+        try {
+          const data = await call('modeSave', {
+            kind: kind,
+            id: item.id,
+            name: item.name,
+            body: item.body,
+            status: done ? 'done' : 'open',
+          });
+          if (!data || data.ok !== true) throw new Error((data && data.error) || '操作失败');
+          setModes({
+            workflows: Array.isArray(data.workflows) ? data.workflows : [],
+            goals: Array.isArray(data.goals) ? data.goals : [],
+            defaultWorkflow: typeof data.defaultWorkflow === 'string' ? data.defaultWorkflow : '',
+          });
+          setMessage({
+            kind: 'ok',
+            text: done
+              ? '已标为完成：它不会再注入任何会话；在「已完成」里可以恢复。'
+              : '已恢复：选中的会话下一步会重新注入它。',
+          });
+        } catch (error) {
+          setMessage({
+            kind: 'err',
+            text: '操作失败：' + String(error && error.message ? error.message : error),
+          });
+        } finally {
+          setModeBusy('');
+        }
+      }, []);
+
       const modeRemove = useCallback(        async function (kind, item) {
           if (!window.confirm('删除「' + item.name + '」？删除后，选了它的会话会回到默认（工作流）或不再有目标（短期目标）。')) {
             return;
@@ -2978,7 +3073,7 @@ window.__ModuleLoader__.load({
       const KIND_LABEL = { handoff: '交接', stage: '阶段目标', waiting: '等待项' };
       const KIND_NOTE = {
         handoff: '交接：写给「另一个对话」的交付信息——目标、现状、下一步、关键路径、怎么算验收通过。',
-        stage: '阶段目标：AI 最近在替用户做的事。写清楚，AI 就不用每次重讲一遍。',
+        stage: '阶段目标（旧类型，不再新建）：会话内的目标请用「短期目标」；这里只保留旧条目供查看/归档。',
         waiting: '等待项：等某个条件满足再执行的任务（通常就是本对话自己等）。',
       };
 
@@ -3102,7 +3197,7 @@ window.__ModuleLoader__.load({
                     setTempForm((prev) => Object.assign({}, prev, { kind: value }));
                   },
                 },
-                ['handoff', 'stage', 'waiting'].map((kind) =>
+                (tempForm.kind === 'stage' ? ['handoff', 'stage', 'waiting'] : ['handoff', 'waiting']).map((kind) =>
                   h('option', { key: kind, value: kind }, KIND_LABEL[kind]),
                 ),
               ),
@@ -3383,6 +3478,9 @@ window.__ModuleLoader__.load({
                 typeof item.file === 'string' && item.file !== ''
                   ? h('span', { className: 'umem-badge' }, '树状详情')
                   : null,
+                kind === 'goal' && item.status === 'done'
+                  ? h('span', { className: 'umem-badge' }, '已完成')
+                  : null,
                 h('span', { className: 'umem-stage' }, item.body.length + ' 字'),
               ),
               h(ModeTree, { text: item.body }),
@@ -3421,6 +3519,17 @@ window.__ModuleLoader__.load({
                       isDefault ? '取消默认' : '设为默认',
                     )
                   : null,
+                kind === 'goal'
+                  ? h(
+                      'button',
+                      {
+                        className: 'umem-btn',
+                        disabled: busy || modeBusy === 'finish:' + item.id,
+                        onClick: function () { void modeFinish(kind, item); },
+                      },
+                      item.status === 'done' ? '恢复' : '标为完成',
+                    )
+                  : null,
                 h(
                   'button',
                   {
@@ -3443,7 +3552,13 @@ window.__ModuleLoader__.load({
               h(
                 'span',
                 { className: 'umem-sub' },
-                (list.length > 0 ? list.length + ' 条 · ' : '') +
+                (kind === 'goal'
+                  ? list.filter((item) => item.status !== 'done').length > 0
+                    ? list.filter((item) => item.status !== 'done').length + ' 条未完成 · '
+                    : ''
+                  : list.length > 0
+                    ? list.length + ' 条 · '
+                    : '') +
                   (kind === 'workflow'
                     ? '可设一个默认；会话里没选过的就跟随默认'
                     : '没有默认，不选就完全不加——不会拿上一次的目标凑数'),
@@ -3794,7 +3909,7 @@ window.__ModuleLoader__.load({
                 setDot(event.target.checked);
               },
             }),
-            '待确认区有未处理的建议时，左侧「多功能记忆」图标显示红点',
+            '待确认区有未处理的建议时，左侧「多级记忆」图标显示红点',
           ),
           h(
             'div',
@@ -3955,7 +4070,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'umem-head' },
-          h('div', { className: 'umem-title' }, '多功能记忆'),
+          h('div', { className: 'umem-title' }, '多级记忆'),
           h(
             'div',
             { className: 'umem-sub' },
@@ -4203,7 +4318,7 @@ window.__ModuleLoader__.load({
         own(
           ctx.slots.inject('sidebar.panellist', function () {
             return ctx.slots.register(
-              { name: 'sidebar.panellist', id: PANEL_ID, order: PANEL_ORDER, label: '多功能记忆' },
+              { name: 'sidebar.panellist', id: PANEL_ID, order: PANEL_ORDER, label: '多级记忆' },
               Icon,
             );
           }),

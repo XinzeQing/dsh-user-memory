@@ -94,7 +94,7 @@ const check = (label, ok, detail) => {
 }
 
 // ---------- storage ---------------------------------------------------------
-check('modes: the memory scaffold is still exactly five files', (await readdir(dir)).length === 5, await readdir(dir))
+check('modes: the memory scaffold is still exactly six files', (await readdir(dir)).length === 6, await readdir(dir))
 check('modes: no modes.json before the first save', !(await readdir(dir)).includes('modes.json'))
 
 const empty = await call({ action: 'modesLoad' })
@@ -149,6 +149,40 @@ check('modes: the injected block is a heading plus the body', sectionText(agentA
 
 const pickedGoal = await call({ action: 'sessionMode', sessionId: 'sess-a', kind: 'goal', id: goalId })
 check('modes: the goal pick is stored and injected', pickedGoal.session.goal === goalId && sectionText(agentA, 'user-memory-goal').includes('光电赛 A 题'))
+check(
+  'modes: the injected goal says it is session-only',
+  sectionText(agentA, 'user-memory-goal').includes('只属于当前会话'),
+)
+
+// A finished goal keeps its text but leaves the prompt, like an archived
+// temporary entry; the panel still sees it with status done.
+const goalBody = '本届光电设计大赛 A 题：光照测量与分级报警，宿舍条件验证。'
+const finished = await call({
+  action: 'modeSave',
+  kind: 'goal',
+  id: goalId,
+  name: '光电赛 A 题',
+  body: goalBody,
+  status: 'done',
+})
+check(
+  'modes: a done goal is not injected even when picked',
+  finished.ok && finished.goals[0].status === 'done' && sectionText(agentA, 'user-memory-goal') === '',
+)
+const reopened = await call({
+  action: 'modeSave',
+  kind: 'goal',
+  id: goalId,
+  name: '光电赛 A 题',
+  body: goalBody,
+  status: 'open',
+})
+check(
+  'modes: restoring it injects again',
+  reopened.ok &&
+    reopened.goals[0].status === 'open' &&
+    sectionText(agentA, 'user-memory-goal').includes('光电赛 A 题'),
+)
 
 // A second conversation created later sees the default and no goal.
 handlers.get('agent/created')({ agent: agentB })

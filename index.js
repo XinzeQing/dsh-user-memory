@@ -62,7 +62,20 @@ const DEFAULT_MAX_CHARS = 6000
 /** The single HTTP route the graphical panel talks to. */
 const ROUTE_PATH = '/api/dsh-user-memory'
 /** Files the panel may read and write; every other name is refused. */
-const EDITABLE_FILES = ['rules-must.md', 'agent.md', 'profile.md', 'rules-should.md', 'log.md']
+const EDITABLE_FILES = ['rules-must.md', 'agent.md', 'profile.md', 'rules-should.md', 'log.md', 'host-env.md']
+/**
+ * The environment index: short facts that are true of this machine, plus one
+ * `## <id>` section per fact holding the details.
+ *
+ * Why a separate file instead of prose in `profile.md`: "this box has a VM and a
+ * RoboCup simulator" is useful in some conversations and pure noise in others,
+ * and the details (paths, versions, commands) are long. Only the preamble — the
+ * one-line facts — is injected; every `## <id>` group stays on disk and is read
+ * by `memory_read(..., section: "<id>")` when a task actually needs it. That is
+ * the same retrieve-on-demand shape the index tier uses, per entry instead of
+ * per file.
+ */
+const HOST_ENV_FILE = 'host-env.md'
 /** Hard ceiling for one saved file, so a runaway paste cannot fill the disk. */
 const MAX_CONTENT_BYTES = 256 * 1024
 
@@ -125,7 +138,11 @@ const TEMP_FILE = 'temp-memory.json'
  * `handoff` is read by ANOTHER conversation, `stage` by every conversation for
  * as long as the stage lasts, `waiting` mostly by the one that created it.
  */
+// `stage` stays readable and editable so entries written before 0.10.0 can still
+// be corrected and archived; it is no longer offered for NEW entries — that role
+// belongs to 「短期目标」, which is per-conversation by design.
 const TEMP_KINDS = ['handoff', 'stage', 'waiting']
+const TEMP_KINDS_NEW = ['handoff', 'waiting']
 const TEMP_KIND_TITLES = { handoff: '交接', stage: '阶段目标', waiting: '等待项' }
 /** Independent budget: this block never touches `maxChars`. */
 const DEFAULT_TEMP_MAX_CHARS = 1200
@@ -205,6 +222,9 @@ const SECTIONS = [
   { file: 'agent.md', title: '行为设定' },
   { file: 'profile.md', title: '用户画像' },
   { file: 'rules-should.md', title: '可选遵守（酌情）' },
+  // Descriptive, not prescriptive: last so it can never crowd a rule, and only
+  // its preamble is injected (see `factsOnly` in `reload`).
+  { file: HOST_ENV_FILE, title: '本机环境', factsOnly: true },
 ]
 
 const PREAMBLE = [
@@ -276,6 +296,25 @@ const TEMPLATES = {
     '<!-- 每次增删改记忆后追加一行：日期 | 改了什么 | 为什么 -->',
     '',
   ].join('\n'),
+
+  'host-env.md': [
+    '# 本机环境',
+    '',
+    '<!--',
+    '  这里只记「这台机器已经配置了什么」，一句一条，以 "- [id] " 开头：',
+    '    - [vmware-2d] Workstation 在 D 盘，Ubuntu 虚拟机与 RoboCup 2D 已装好。',
+    '  这一节会随用户长期记忆一起注入，所以只写“有什么”，不写路径、版本、命令。',
+    '  具体细节写进下面同名的 `## <id>` 一节——那一节永远不进上下文，',
+    '  AI 需要时会自己调 memory_read("host-env.md", section: "<id>") 翻出来。',
+    '  没有对应 `## <id>` 的条目仍然会注入，只是没有详情可读。',
+    '  本文件为空（或只剩注释）时不会被注入。',
+    '-->',
+    '',
+    '## 详情',
+    '',
+    '<!-- 详情按 id 分节，例如 `## vmware-2d`。这一整组不注入。 -->',
+    '',
+  ].join('\n'),
 }
 
 /**
@@ -318,13 +357,20 @@ function parseDoc(text) {
   // run BEFORE the comment belongs to that entry's separator, so compose can put
   // the comment back in exactly the same place.
   let keepSep = null
+  // The blank run the walk hits at the end of the input is the file's own tail:
+  // a save has to put back exactly that many newlines, or the final blank line is
+  // silently lost (a file ending "\n\n" comes back ending "\n").
+  let tail = ''
   while (i < lines.length) {
     let blanks = 0
     while (i < lines.length && BLANK_LINE.test(lines[i])) {
       blanks += 1
       i += 1
     }
-    if (i >= lines.length) break
+    if (i >= lines.length) {
+      tail = '\n'.repeat(blanks)
+      break
+    }
     const sep = '\n'.repeat(blanks + 1)
     const line = lines[i]
     if (
@@ -398,6 +444,7 @@ function parseDoc(text) {
     keepSep = null
     push(entry)
   }
+  doc.tail = tail
   return doc
 }
 
@@ -423,7 +470,10 @@ function composeDoc(doc) {
     if (group.title) add(`## ${group.title}`, group.sep || '\n\n')
     emit(group.entries)
   }
-  return `${parts.join('')}\n`
+  // `doc.tail` is the exact blank run that ended the file. Without it (a doc
+  // built by hand or by an older panel) fall back to the one trailing newline
+  // every memory file used to end with.
+  return `${parts.join('')}${typeof doc.tail === 'string' ? doc.tail : '\n'}`
 }
 
 /** Flatten a doc into its entries, keeping the group each one belongs to. */
@@ -466,6 +516,25 @@ function docBlocks(doc) {
   return blocks
 }
 
+/** How many entries the panel should count for a file: 本机环境 counts facts only. */
+function entryCountFor(file, doc) {
+  const spec = SECTIONS.find((entry) => entry.file === file)
+  return spec?.factsOnly === true ? hostFacts(doc).length : flattenDoc(doc).length
+}
+
+/**
+ * The facts of 本机环境: entries that do not sit under a named group, i.e.
+ * everything before the first `## 详情`. `parseDoc` puts loose bullets in an
+ * untitled group rather than `doc.preamble`, so both places are read here.
+ */
+function hostFacts(doc) {
+  const facts = [...doc.preamble]
+  for (const group of doc.groups) {
+    if (group.title === '') facts.push(...group.entries)
+  }
+  return facts
+}
+
 /** The conversation an agent belongs to: `Agent.id` IS the session id. */
 function sessionIdOf(agent) {
   const id = agent?.session?.id ?? agent?.id
@@ -484,30 +553,39 @@ function sessionIdOf(agent) {
 function describeInjection(file, content, report) {
   const spec = SECTIONS.find((entry) => entry.file === file)
   if (spec === undefined) return '这个文件不注入（只作为用户自己的记录）。'
-  const entries = flattenDoc(parseDoc(content)).filter((entry) => entry.text.trim() !== '')
-  if (entries.length === 0) return '目前这一节是空的（只剩标题或注释），不会注入。'
+  const doc = parseDoc(content)
+  // For 本机环境 only the facts are injected; the `## <id>` groups are details
+  // that never reach the prompt, so counting them here would overstate the cost.
+  const source = spec.factsOnly === true ? hostFacts(doc) : flattenDoc(doc)
+  const entries = source.filter((entry) => entry.text.trim() !== '')
+  const detailGroups = doc.groups.filter((group) => group.title !== '').length
+  const detailNote =
+    spec.factsOnly === true && detailGroups > 0
+      ? ` 另有 ${detailGroups} 节详情不注入，AI 需要时自己读。`
+      : ''
+  if (entries.length === 0) return `目前这一节是空的（只剩标题或注释），不会注入。${detailNote}`
   const size = entries.reduce((sum, entry) => sum + [...entry.text].length, 0)
   const count = entries.length
-  if (report === undefined) return `已生效：这一节会注入（约 ${size} 字，${count} 条）。`
+  if (report === undefined) return `已生效：这一节会注入（约 ${size} 字，${count} 条）。${detailNote}`
   const share = report.totalChars === 0 ? 100 : Math.round((report.injectedChars / report.totalChars) * 100)
   const total =
     `目前整块注入约 ${report.injectedChars} 字：记忆共 ${report.totalChars} 字，` +
     `保留 ${share}%；预算 ${report.budget} 字。`
   const section = report.sections.find((item) => item.file === file)
-  if (section === undefined) return `已保存，但预算在前面几节就用完了，这一节这次没有被注入。${total}`
+  if (section === undefined) return `已保存，但预算在前面几节就用完了，这一节这次没有被注入。${total}${detailNote}`
   // A pinned entry that still got cut means the budget cannot even honour the
   // reservation — say so instead of reporting it as an ordinary overflow.
   const pinnedCut = section.entries.filter((entry) => entry.pinned === true && entry.fitted !== 'full').length
   const pinnedNote =
     pinnedCut === 0 ? '' : ` 其中有 ${pinnedCut} 条是你固定过的：预算连固定名额都不够，请删掉别的内容或调大 maxChars。`
   if (section.fitted === 'dropped') {
-    return `已保存，但预算已满，这一节 ${count} 条这次全部没有注入（内容仍然保存在文件里）。${total}${pinnedNote}`
+    return `已保存，但预算已满，这一节 ${count} 条这次全部没有注入（内容仍然保存在文件里）。${total}${pinnedNote}${detailNote}`
   }
   if (section.fitted === 'partial') {
     const missing = section.entries.filter((entry) => entry.fitted !== 'full').length
-    return `已保存，但超出预算：这一节 ${count} 条里有 ${missing} 条这次没有注入（内容仍然保存在文件里）。${total}${pinnedNote}`
+    return `已保存，但超出预算：这一节 ${count} 条里有 ${missing} 条这次没有注入（内容仍然保存在文件里）。${total}${pinnedNote}${detailNote}`
   }
-  return `已生效：这一节 ${count} 条会整节注入（约 ${size} 字）。${total}`
+  return `已生效：这一节 ${count} 条会整节注入（约 ${size} 字）。${total}${detailNote}`
 }
 
 /**
@@ -549,6 +627,11 @@ function normalizeDoc(input) {
   if (input === null || typeof input !== 'object') return undefined
   return {
     title: text(input.title, 200),
+    // The blank run after the last block. Only newlines are legal here: any other
+    // character would let a payload write stray text past the last entry. A doc
+    // without the field (hand-built, or from an older panel) means "one newline",
+    // so an absent value must stay undefined instead of falling through as ''.
+    tail: typeof input.tail === 'string' && /^\n{0,8}$/.test(input.tail) ? input.tail : undefined,
     comments: Array.isArray(input.comments) ? input.comments.slice(0, 50).map((item) => text(item, 4000)) : [],
     preamble: Array.isArray(input.preamble) ? input.preamble.slice(0, 500).map(entry) : [],
     groups: Array.isArray(input.groups)
@@ -753,7 +836,8 @@ function firstLineOf(body) {
 const TEMP_PREAMBLE = [
   '## 临时记忆（活跃工作集）',
   '',
-  '以下条目是**还没做完的事**，由用户在对话里要求写入：跨对话交接、当前阶段目标、等到某个条件就要执行的待办。',
+  '以下条目是**还没做完的跨会话工作**：交接给另一个对话的活、等到某个条件才执行的待办。',
+  '**本会话的目标不写这里**——那是「短期目标」，换会话就该消失。',
   '它们不是永久规则，也不是参考资料，做完就会被清理掉。',
 ].join('\n')
 
@@ -900,7 +984,7 @@ function userMessage(text) {
 function acceptedText(items) {
   const lines = [
     '<MEMORY_SUGGESTION_ACCEPTED>',
-    '用户在右侧「多功能记忆 → 待确认」里采纳了这些记忆建议：',
+    '用户在右侧「多级记忆 → 待确认」里采纳了这些记忆建议：',
   ]
   for (const item of items) {
     lines.push('', `#${item.id} → ${item.file}`)
@@ -936,7 +1020,7 @@ function acceptedText(items) {
 function declinedText(items) {
   const lines = [
     '<MEMORY_SUGGESTION_DECLINED>',
-    '用户在右侧「多功能记忆 → 待确认」里没有采纳这些记忆建议：',
+    '用户在右侧「多级记忆 → 待确认」里没有采纳这些记忆建议：',
   ]
   for (const item of items) {
     lines.push('', `#${item.id} → ${item.file}`)
@@ -1157,6 +1241,12 @@ export async function apply(ctx, config = {}) {
     }
     // Only present when set: a workflow without details must serialise back
     // byte-identical to what an older version wrote.
+    // Only present when the goal is finished: an untouched goal serialises back
+    // byte-identical to what an older version wrote.
+    if (item.status === 'done') {
+      entry.status = 'done'
+      if (typeof item.doneAt === 'string') entry.doneAt = item.doneAt
+    }
     if (typeof item.file === 'string' && WORKFLOW_DETAIL_FILE.test(item.file)) entry.file = item.file
     return entry
   }
@@ -1244,6 +1334,20 @@ export async function apply(ctx, config = {}) {
     return `## ${label}：${item.name}\n\n${item.body}${detail}`
   }
 
+  /**
+   * A goal is session-scoped by design, so the section says so once: the model
+   * must not treat it as something that survives into the next conversation.
+   * A finished goal stays in modes.json but injects nothing.
+   */
+  const renderGoal = (item) => {
+    if (item === null || item.status === 'done') return ''
+    return (
+      `## 当前短期目标：${item.name}\n\n` +
+      '（这一段只属于当前会话：换掉芯片就消失，不跨对话；要交给别的对话，用临时记忆的 handoff。）\n\n' +
+      item.body
+    )
+  }
+
   // Auto mode injects a MENU instead of a workflow. The menu must stay stable
   // and small: it is part of the cached prefix, and it must never look like a
   // instruction to use something — the model still decides, then reads.
@@ -1305,7 +1409,10 @@ export async function apply(ctx, config = {}) {
       ok: true,
       path: modesPath,
       workflows: modes.workflows,
-      goals: modes.goals,
+      // `status` is a view field, not storage: an untouched goal stays byte-identical.
+      goals: modes.goals.map((item) =>
+        item.status === 'done' ? { ...item, status: 'done' } : { ...item, status: 'open' },
+      ),
       defaultWorkflow: modes.defaultWorkflow,
       sessionId,
       // `auto` is not a missing pick: the section switches to a menu, and the
@@ -1320,6 +1427,7 @@ export async function apply(ctx, config = {}) {
         workflowName: workflow === null ? '' : workflow.name,
         goal: goal === null ? '' : goal.id,
         goalName: goal === null ? '' : goal.name,
+        goalDone: goal !== null && goal.status === 'done',
       },
     }
   }
@@ -1459,16 +1567,17 @@ export async function apply(ctx, config = {}) {
       '把一条「临时记忆」写进跨对话的活跃工作集（会自动注入到之后的每一步上下文里）。**只在用户明确要求时调用**：' +
       '用户说「写临时记忆 / 记到临时记忆 / 交付记忆 / 换会话执行 / 下次对话接着做」，或让你把某件事记下来交给别的对话。' +
       '除此之外一律不要调用——不要在你觉得有用时写，不要自动总结，不要顺手记，否则会吃满用户的上下文预算。' +
-      'kind：handoff=交接（给另一个对话的交付信息）、stage=阶段目标（眼下在做的事，减少重复说明）、' +
-      'waiting=等待项（等条件满足再执行）。交接条目同时是交付文档，正文可以写长、写全；' +
+      'kind：handoff=交接（给另一个对话的交付信息）、waiting=等待项（等条件满足再执行）。' +
+      '**不要用它记「这次会话要干什么」——那是会话里的「短期目标」**，换会话就该消失；' +
+      '也不要把这一层当项目文档库：它只承担跨会话的未完成工作。交接条目同时是交付文档，正文可以写长、写全；' +
       '但这一层有独立的小预算（默认 1200 字），装不下的条目不会进上下文，只会留下 #id 和文件路径——' +
       '要给对话直接用的内容写短，长文档交给交接条目。',
     parameters: toolSchema({
       kind: {
         type: 'string',
         required: true,
-        enum: TEMP_KINDS,
-        description: '条目类型：handoff / stage / waiting。',
+        enum: TEMP_KINDS_NEW,
+        description: '条目类型：handoff / waiting。',
       },
       title: {
         type: 'string',
@@ -1508,7 +1617,10 @@ export async function apply(ctx, config = {}) {
     execute: async (args) => {
       if (!tempEnabled) throw new Error('临时记忆未启用：插件配置里的 tempMemory 没有打开')
       const kind = typeof args?.kind === 'string' ? args.kind : ''
-      if (!TEMP_KINDS.includes(kind)) throw new Error(`不允许的条目类型：${kind || '(空)'}`)
+      // `stage` is still readable/editable in old stores, but new ones belong to
+      // 「短期目标」 (per-conversation), so the tool says so instead of a generic enum error.
+      if (kind === 'stage') throw new Error('「阶段目标」不再新建：会话内的目标请用「短期目标」，跨会话交接请用 handoff')
+      if (!TEMP_KINDS_NEW.includes(kind)) throw new Error(`不允许的条目类型：${kind || '(空)'}`)
       const title =
         typeof args?.title === 'string' ? args.title.trim().slice(0, MAX_TEMP_TITLE_CHARS) : ''
       const body = typeof args?.body === 'string' ? args.body.trim() : ''
@@ -1998,7 +2110,28 @@ export async function apply(ctx, config = {}) {
         if (entries.length > 0) indexed.push({ spec, tier, count: entries.length, sample: entries[0].text })
         continue
       }
-      const blocks = docBlocks(doc)
+      // 本机环境 keeps its details in `## <id>` groups. Only the preamble — the
+      // one-line facts — is a memory; the groups are reference material that
+      // `memory_read(..., section)` fetches on demand. The `id` is the section
+      // name, so the note below tells the model how to ask for the detail.
+      let blocks = docBlocks(doc)
+      if (spec.factsOnly === true) {
+        blocks = hostFacts(doc).map((entry, index) => ({
+          kind: 'entry',
+          text: entry.text,
+          sep: entry.sep,
+          entryIndex: index,
+          group: '',
+          keep: entry.keep === true,
+        }))
+        blocks.unshift({
+          kind: 'heading',
+          text:
+            '（每条只有一句事实；详情不在上下文里，需要时用 ' +
+            `memory_read(file: "${HOST_ENV_FILE}", section: "<条目开头的 id>") 取）`,
+          sep: '',
+        })
+      }
       if (blocks.some((block) => block.kind === 'entry')) parts.push({ file: spec.file, title: spec.title, blocks })
     }
     lastReport = render(parts, maxChars, dir)
@@ -2100,7 +2233,7 @@ export async function apply(ctx, config = {}) {
           name: GOAL_SECTION_NAME,
           order: GOAL_SECTION_ORDER,
           interpolate: false,
-          text: () => renderMode('当前短期目标', goalFor(sessionIdOf(agent))),
+          text: () => renderGoal(goalFor(sessionIdOf(agent))),
         })
       })
       modeFibers.set(agent, fiber)
@@ -2155,7 +2288,7 @@ export async function apply(ctx, config = {}) {
       for (const file of EDITABLE_FILES) {
         const content = await readFile(join(dir, file), 'utf8').catch(() => '')
         const doc = lastDocs.get(file) ?? parseDoc(content)
-        files.push({ file, content, doc, entries: flattenDoc(doc).length, tier: tierOf(file) })
+        files.push({ file, content, doc, entries: entryCountFor(file, doc), tier: tierOf(file) })
       }
       return Response.json({
         ok: true,
@@ -2171,6 +2304,30 @@ export async function apply(ctx, config = {}) {
         // show its own tab (path, budget state, how many are still open).
         temp: { enabled: tempEnabled, path: tempPath, open: openTempCount() },
       })
+    }
+
+    // 记忆海的第五类点：把宿主当前可见的技能目录一并给面板。只读，不改任何
+    // 文件，也不进上下文；宿主没有这个服务（或被裁掉的构建）时如实报错，
+    // 面板照常画其余几类。
+    if (action === 'skills') {
+      const skills = ctx.get('skills')
+      if (skills === undefined || typeof skills.list !== 'function') {
+        return Response.json({ ok: false, error: '宿主没有 skills 服务' }, { status: 500 })
+      }
+      try {
+        const list = await skills.list({})
+        const items = (Array.isArray(list) ? list : []).map((item) => ({
+          name: String(item?.name ?? ''),
+          description: String(item?.description ?? ''),
+          whenToUse: typeof item?.whenToUse === 'string' ? item.whenToUse : '',
+          provider: String(item?.provider ?? ''),
+          modelInvocable: item?.invocation?.modelInvocable === true,
+          userInvocable: item?.invocation?.userInvocable === true,
+        }))
+        return Response.json({ ok: true, items })
+      } catch (error) {
+        return Response.json({ ok: false, error: `读取技能列表失败：${String(error)}` }, { status: 500 })
+      }
     }
 
     // The exact text the model will read, byte for byte: this returns the same
@@ -2354,6 +2511,12 @@ export async function apply(ctx, config = {}) {
         )
       }
       const given = payload?.id === undefined || payload?.id === null ? '' : String(payload.id)
+      if (given === '' && kind === 'stage') {
+        return Response.json(
+          { ok: false, error: '「阶段目标」不再新建：会话内的目标请用「短期目标」，跨会话交接请用 handoff' },
+          { status: 400 },
+        )
+      }
       const now = new Date().toISOString()
       let targetId = given
       if (given === '') {
@@ -2513,6 +2676,20 @@ export async function apply(ctx, config = {}) {
         if (file !== '') item.file = file
         else delete item.file
       }
+      // Goal lifecycle: 完成 / 恢复. Only written when the caller asks for it,
+      // so a plain edit of an open goal adds no field at all.
+      if (kind === 'goal' && (payload?.status === 'done' || payload?.status === 'open')) {
+        const item = list.find((entry) => entry.id === id)
+        if (item !== undefined) {
+          if (payload.status === 'done') {
+            item.status = 'done'
+            item.doneAt = now
+          } else {
+            delete item.status
+            delete item.doneAt
+          }
+        }
+      }
       try {
         await saveModes()
       } catch (error) {
@@ -2650,7 +2827,7 @@ export async function apply(ctx, config = {}) {
         file,
         content,
         doc: lastDocs.get(file) ?? parseDoc(content),
-        entries: flattenDoc(parseDoc(content)).length,
+        entries: entryCountFor(file, parseDoc(content)),
         injection: describeInjection(file, content, lastReport),
         report: panelReport(lastReport),
       })

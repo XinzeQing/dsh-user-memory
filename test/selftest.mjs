@@ -23,7 +23,7 @@ function makeCtx() {
   // `captured` is the FIRST section the plugin registers (the long-term memory
   // block); every other section lands in `sections` so a test can pick one by
   // name. Keeping `captured` as "the memory block" is what the older checks read.
-  const box = { captured: null, sections: [], disposers: [], route: null, tools: [], preStep: null }
+  const box = { captured: null, sections: [], disposers: [], route: null, tools: [], preStep: null, skills: undefined }
   const ctx = {
     logger: { info: () => {}, warn: (m) => console.log('[warn]', m) },
     effect(fn) { box.disposers.push(fn()) },
@@ -39,6 +39,12 @@ function makeCtx() {
     on(event, handler) {
       if (event === 'agent/pre-step') box.preStep = handler
       return () => {}
+    },
+    // `handle` asks the plugin context for the skills registry by name (the
+    // memory sea's fifth cluster); absent unless a test installs one.
+    get(name) {
+      if (name === 'skills') return box.skills
+      return undefined
     },
     // Stands in for `ctx.inject([...], cb)` for both services the plugin asks
     // for; captures the route and the tool definitions the plugin registers so
@@ -73,7 +79,7 @@ const fresh = a.box.captured.text()
 check('section name', a.box.captured.name === 'user-memory')
 check('section order', a.box.captured.order === -500)
 check('text is provider fn', typeof a.box.captured.text === 'function')
-check('scaffold made 5 files', (await readdir(dir1)).length === 5, (await readdir(dir1)).sort().join(','))
+check('scaffold made 6 files', (await readdir(dir1)).length === 6, (await readdir(dir1)).sort().join(','))
 check('fresh: injects the seeded hard rule', fresh.includes('只有用户明确说'))
 check('fresh: heading-only files are NOT injected', !fresh.includes('### 我的行为设定') && !fresh.includes('### 用户画像') && !fresh.includes('### 可选遵守'))
 check('fresh: no HTML comment leaks into prompt', !fresh.includes('<!--'))
@@ -191,7 +197,7 @@ const route = a.box.route
 check('route: path and method', route !== null && route.path === '/api/dsh-user-memory' && route.methods.includes('POST'))
 
 const loaded = await (await route.fetch(request({ action: 'load' }))).json()
-check('route load: ok + all five files', loaded.ok === true && loaded.files.length === 5, loaded.files.map((f) => f.file).join(','))
+check('route load: ok + all six files', loaded.ok === true && loaded.files.length === 6, loaded.files.map((f) => f.file).join(','))
 check('route load: reports the directory', loaded.dir === dir1)
 
 const saved = await (await route.fetch(request({ action: 'save', file: 'rules-must.md', content: '# 必须遵守\n\n- 面板写入测试。\n' }))).json()
@@ -220,6 +226,42 @@ check('route: refuses an unknown action', unknown.ok === false)
 
 const garbage = await (await route.fetch({ json: async () => { throw new Error('bad body') } })).json()
 check('route: survives a malformed body', garbage.ok === false)
+
+// ---------- 6b. the skills action (memory sea's fifth cluster) ----------
+const noSkills = await (await route.fetch(request({ action: 'skills' }))).json()
+check('route skills: absent service reported, not thrown', noSkills.ok === false && noSkills.error.includes('没有 skills'), noSkills.error)
+
+a.box.skills = {
+  list: async () => [
+    {
+      name: 'alpha',
+      description: 'does alpha',
+      whenToUse: 'use alpha',
+      provider: 'filesystem',
+      invocation: { modelInvocable: true, userInvocable: false },
+    },
+    { name: 'beta', description: 'does beta', provider: 'embedded', invocation: { modelInvocable: false, userInvocable: true } },
+  ],
+}
+const skillList = await (await route.fetch(request({ action: 'skills' }))).json()
+check('route skills: ok + items', skillList.ok === true && skillList.items.length === 2, JSON.stringify(skillList))
+check(
+  'route skills: keeps name/description/whenToUse/provider/flags',
+  skillList.items[0].name === 'alpha' &&
+    skillList.items[0].description === 'does alpha' &&
+    skillList.items[0].whenToUse === 'use alpha' &&
+    skillList.items[0].provider === 'filesystem' &&
+    skillList.items[0].modelInvocable === true &&
+    skillList.items[0].userInvocable === false,
+)
+check(
+  'route skills: missing optional fields are empty, not undefined',
+  skillList.items[1].whenToUse === '' && skillList.items[1].userInvocable === true && skillList.items[1].modelInvocable === false,
+)
+
+a.box.skills = { list: async () => { throw new Error('boom') } }
+const broken = await (await route.fetch(request({ action: 'skills' }))).json()
+check('route skills: a throwing registry reported, not thrown', broken.ok === false && broken.error.includes('读取技能列表失败'), broken.error)
 
 // ---------- 7. the panel switch (runtime state file) ----------
 // The switch exists because `config` is a load-time snapshot the panel cannot

@@ -119,7 +119,7 @@ check(
 check(
   'tools: suggest enumerates exactly the editable files',
   JSON.stringify(suggest.parameters.properties.file.enum) ===
-    JSON.stringify(['rules-must.md', 'agent.md', 'profile.md', 'rules-should.md', 'log.md']),
+    JSON.stringify(['rules-must.md', 'agent.md', 'profile.md', 'rules-should.md', 'log.md', 'host-env.md']),
 )
 check('tools: text is required', suggest.parameters.required.includes('text'))
 check(

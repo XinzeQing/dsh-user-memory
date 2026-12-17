@@ -162,13 +162,13 @@ check(
   desc.includes('一律不要调用') && desc.includes('不要自动总结'),
 )
 check(
-  'gate: the three kinds are advertised with their meaning',
-  desc.includes('handoff=交接') && desc.includes('stage=阶段目标') && desc.includes('waiting=等待项'),
+  'gate: handoff and waiting are advertised with their meaning',
+  desc.includes('handoff=交接') && desc.includes('waiting=等待项') && !desc.includes('stage=阶段目标'),
 )
 check(
   'gate: kind is an enum in the schema',
   JSON.stringify(tool(on.box, 'temp_memory').parameters.properties.kind.enum) ===
-    JSON.stringify(['handoff', 'stage', 'waiting']),
+    JSON.stringify(['handoff', 'waiting']),
 )
 
 const refusal = async (args) => {
@@ -180,8 +180,12 @@ const refusal = async (args) => {
   }
 }
 check('gate: an unknown kind is refused', (await refusal({ kind: 'note', title: 'x', body: 'y' })).includes('不允许的条目类型'))
-check('gate: an empty title is refused', (await refusal({ kind: 'stage', title: '   ', body: 'y' })).includes('标题不能为空'))
-check('gate: an empty body is refused', (await refusal({ kind: 'stage', title: 'x', body: '  ' })).includes('正文不能为空'))
+check('gate: an empty title is refused', (await refusal({ kind: 'handoff', title: '   ', body: 'y' })).includes('标题不能为空'))
+check('gate: an empty body is refused', (await refusal({ kind: 'handoff', title: 'x', body: '  ' })).includes('正文不能为空'))
+check(
+  'gate: a new 阶段目标 is refused — that role is 短期目标 now',
+  (await refusal({ kind: 'stage', title: 'x', body: 'y' })).includes('不再新建'),
+)
 
 // ---------- 5. 完成即清理，但数据留着 ----------
 const done = await tool(on.box, 'temp_memory_done').execute({
@@ -226,7 +230,7 @@ await useHome()
 const bud = makeCtx()
 await apply(bud.ctx, { dir: dir2, tempMemory: true, tempMaxChars: 320, maxChars: 400 })
 const t = tool(bud.box, 'temp_memory')
-await t.execute({ kind: 'stage', title: '小条目一', body: '短正文一。' })
+await t.execute({ kind: 'handoff', title: '小条目一', body: '短正文一。' })
 await t.execute({ kind: 'handoff', title: '大条目', body: '长正文。'.repeat(120) })
 await t.execute({ kind: 'waiting', title: '小条目三', body: '短正文三。' })
 const capped = block(bud.box, 'user-memory-temp')
@@ -252,7 +256,7 @@ await apply(grow.ctx, { dir: dir3, tempMemory: true })
 const gTool = tool(grow.box, 'temp_memory')
 const gDone = tool(grow.box, 'temp_memory_done')
 for (let i = 0; i < 25; i += 1) {
-  const created = await gTool.execute({ kind: 'stage', title: `第 ${i + 1} 条`, body: `正文 ${i + 1}` })
+  const created = await gTool.execute({ kind: 'handoff', title: `第 ${i + 1} 条`, body: `正文 ${i + 1}` })
   await gDone.execute({ id: created.id, note: 'done' })
 }
 const grown = (await storeOf()).items
@@ -260,9 +264,9 @@ check('prune: finished entries are capped at 20', grown.length === 20, String(gr
 check('prune: the newest archive survives', grown[grown.length - 1].title === '第 25 条', grown[grown.length - 1].title)
 check('prune: only finished entries are ever dropped', grown.every((item) => item.status === 'done'))
 // …and an open entry is immortal, however many archives pile up.
-await gTool.execute({ kind: 'stage', title: '还没做完的一条', body: '正文。' })
+await gTool.execute({ kind: 'handoff', title: '还没做完的一条', body: '正文。' })
 for (let i = 0; i < 25; i += 1) {
-  const created = await gTool.execute({ kind: 'stage', title: `后补 ${i + 1}`, body: `正文 ${i + 1}` })
+  const created = await gTool.execute({ kind: 'handoff', title: `后补 ${i + 1}`, body: `正文 ${i + 1}` })
   await gDone.execute({ id: created.id, note: 'done' })
 }
 const regrown = (await storeOf()).items
@@ -320,7 +324,7 @@ check('tempDelete: removes it from disk', gone.ok === true && gone.items.length 
 const goneAgain = await posted(route, { action: 'tempDelete', id: '1' })
 check('tempDelete: a second delete is a clean refusal', goneAgain.ok === false)
 
-const toClean = await posted(route, { action: 'tempSave', kind: 'stage', title: '清理目标', body: '正文。' })
+const toClean = await posted(route, { action: 'tempSave', kind: 'handoff', title: '清理目标', body: '正文。' })
 await posted(route, { action: 'tempDone', id: toClean.id })
 const cleaned = await posted(route, { action: 'tempCleanup' })
 check(
@@ -334,7 +338,7 @@ const beforeCount = (await storeOf()).items.length
 const offPanel = makeCtx()
 await apply(offPanel.ctx, { dir: dir4 })
 const offRoute = offPanel.box.route
-const refusedSave = await posted(offRoute, { action: 'tempSave', kind: 'stage', title: 'x', body: 'y' })
+const refusedSave = await posted(offRoute, { action: 'tempSave', kind: 'handoff', title: 'x', body: 'y' })
 check('disabled: tempSave is refused', refusedSave.ok === false, refusedSave.error)
 const offLoad = await posted(offRoute, { action: 'tempLoad' })
 check('disabled: tempLoad still answers, and says it is off', offLoad.ok === true && offLoad.enabled === false)
@@ -392,7 +396,7 @@ check(
   block(other.box, 'user-memory-temp').includes('外部写入的阶段目标') === false,
   block(other.box, 'user-memory-temp'),
 )
-const after = await tool(other.box, 'temp_memory').execute({ kind: 'stage', title: '接在内存里的 id 之后', body: '正文。' })
+const after = await tool(other.box, 'temp_memory').execute({ kind: 'handoff', title: '接在内存里的 id 之后', body: '正文。' })
 check('limit: ids keep counting from the in-process store', after.id === '4', JSON.stringify(after))
 check(
   'limit: the next write overwrites the hand edit',

@@ -423,7 +423,7 @@ await flush(() => { root.render(React.createElement(Panel)) })
 // this is the first-visit default.)
 check(
   'panel: opens on 临时记忆, not on the first file',
-  text().includes('跨对话交接、阶段目标、等待项') && text().includes('临时记忆'),
+  text().includes('跨会话交接、等待项') && text().includes('临时记忆'),
   (container.querySelector('.umem-hintbar') || {}).textContent || 'MISSING',
 )
 
@@ -622,7 +622,7 @@ check(
 
 await click(buttonByText('临时记忆'))
 check('panel: an empty store says so, and says why it stays empty', text().includes('临时记忆是空的') && text().includes('只在被明确要求时才写'))
-check('panel: the form offers all three kinds', container.querySelectorAll('.umem-select option').length === 3)
+check('panel: the form offers both kinds', container.querySelectorAll('.umem-select option').length === 2)
 const titleBox = container.querySelector('.umem-input')
 const bodyBox = container.querySelector('.umem-bigt')
 check(
