@@ -1,0 +1,58 @@
+name: Publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish to npm (Trusted Publishing)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      # Trusted Publishing needs npm CLI >= 11.5.1; Node 24 bundles one.
+      - name: Verify Node and npm
+        run: |
+          node -v
+          npm -v
+          node -e "const [a,b,c]=require('child_process').execSync('npm --version').toString().trim().split('.').map(Number); if (a < 11 || (a === 11 && (b < 5 || (b === 5 && c < 1)))) { console.error('npm CLI ' + a + '.' + b + '.' + c + ' is older than 11.5.1'); process.exit(1); }"
+
+      # Publishing is for release versions only: `-local.N` is the unpublished
+      # working number and must be converged first.
+      - name: Refuse local versions and mismatched tags
+        shell: bash
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          case "$version" in
+            *-local.*) echo "::error::refusing to publish local version $version"; exit 1 ;;
+          esac
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match package.json v$version"
+            exit 1
+          fi
+          echo "publishing dsh-user-memory@$version"
+
+      - name: Test
+        run: |
+          node --check index.js
+          node --check client.js
+          node test/selftest.mjs
+          node test/suggest-test.mjs
+          node test/temp-test.mjs
+          node test/modes-test.mjs
+          node test/panel-test.mjs
+
+      - name: Publish
+        run: npm publish --provenance

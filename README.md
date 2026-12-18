@@ -323,6 +323,23 @@ profile 用 `link:` 依赖指向插件目录（不拷贝），装好后 `<DSH_HO
 
 当时自测项数：57 / 55 / 72 / 31 / 90，五个文件全绿（见下）。
 
+## 发版（npm Trusted Publishing）
+
+发布走 GitHub Actions 的 OIDC 信任发布，不再使用长期 token。工作流是 `.github/workflows/publish.yml`：推送 `v*` 标签（或在 Actions 页面手动 `workflow_dispatch`）时，先校验版本号并跑测试，再用 `npm publish --provenance` 发布。工作流拒绝 `-local.N` 版本，并要求标签 `v<版本号>` 与 `package.json` 一致。
+
+首次使用要在 npm 网页配置一次（需要登录账号，无法用命令代替）：
+
+1. 打开 `https://www.npmjs.com/package/dsh-user-memory` → **Settings** → **Trusted Publisher**，选 **GitHub Actions**。
+2. Organization or user 填 `XinzeQing`，Repository 填 `dsh-user-memory`，Workflow filename 填 `publish.yml`，Environment name 留空，点 **Set up connection**。
+
+之后每次发版：
+
+1. 把 `package.json` 的版本号从 `-local.N` 收敛成发布号（如 `0.9.1`）。
+2. 提交并推送 `main`。
+3. 打标签并推送：`git tag v0.9.1 && git push --tags`。
+
+工作流会自动跑测试、生成 provenance 签名并发布。失败时看 Actions 页面的日志。
+
 ## 自测
 
 ```
