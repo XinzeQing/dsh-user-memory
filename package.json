@@ -1,7 +1,7 @@
 {
   "name": "dsh-user-memory",
-  "version": "0.9.1",
-  "description": "User-authored tiered memory for DeepSeek Harness: must/should rules, user profile, and agent behavior setting, injected as a system-prompt section, plus a host-environment index whose one-line facts are injected while details are read on demand, plus a temporary working set (cross-session handoffs, stage goals, waiting items) that leaves the prompt as soon as it is finished, plus per-conversation 工作流 / 短期目标 picked from chips beside the composer. Chinese graphical panel for viewing and editing all of it. Writes only ever happen when the user asks or saves.",
+  "version": "1.0.0",
+  "description": "DSH 多级记忆 · 分层记忆、可选自动审批、设备环境、会话技能推荐、工作流与记忆海。新装默认人工核查。",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -44,6 +44,8 @@
   },
   "files": [
     "index.js",
+    "context.js",
+    "test/context-test.mjs",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

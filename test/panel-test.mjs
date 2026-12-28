@@ -95,6 +95,9 @@ const FILES = ['rules-must.md', 'agent.md', 'profile.md', 'rules-should.md', 'lo
 let items = []
 const sent = []
 let lastResolve = null
+// The 技能提示 panel state, mirrored across the route boundary.
+let pinSkills = [{ dir: 'alpha', name: 'alpha', labels: ['硬件', '555'], description: 'does alpha' }]
+let pinnedSkills = []
 // Mirrors the host's runtime switch state, so the panel is driven the way the
 // real route drives it (including the `source` it reports back).
 let capture = { on: false, source: 'config' }
@@ -339,6 +342,48 @@ function route(payload) {
     tempStore.items = tempStore.items.filter((i) => i.status !== 'done')
     return tempReply()
   }
+  if (payload.action === 'skillPinList') {
+    return {
+      ok: true,
+      roots: ['C:\\Users\\example\\.dsh\\skills'],
+      skills: pinSkills.map((s) => Object.assign({}, s, { labels: [...s.labels] })),
+      pinned: [...pinnedSkills],
+    }
+  }
+  if (payload.action === 'skillPinSet') {
+    pinnedSkills = payload.on === true
+      ? [...new Set([...pinnedSkills, payload.skill])]
+      : pinnedSkills.filter((n) => n !== payload.skill)
+    return { ok: true, pinned: [...pinnedSkills] }
+  }
+  if (payload.action === 'skillPinSetLabels') {
+    const skill = pinSkills.find((s) => s.dir === payload.skill || s.name === payload.skill)
+    if (!skill) return { ok: false, error: '找不到这个技能' }
+    skill.labels = [...payload.labels]
+    return { ok: true, file: 'C:\\Users\\example\\.dsh\\skills\\' + skill.dir + '\\SKILL.md', labels: [...payload.labels], wrote: 'updated' }
+  }
+  if (payload.action === 'skillCatalog') {
+    return {
+      ok: true,
+      local: true,
+      registered: true,
+      roots: [],
+      managed: [],
+      notice: '',
+      items: [
+        { name: 'alpha', description: 'does alpha', whenToUse: '', source: 'user', provider: 'filesystem', modelInvocable: true, userInvocable: true, identity: 's-1', star: false },
+        { name: 'beta', description: 'does beta', whenToUse: '', source: 'plugin', provider: 'filesystem', modelInvocable: true, userInvocable: false, identity: 's-2', star: true },
+      ],
+      chosen: ['s-1'],
+      hint: 'alpha',
+    }
+  }
+  if (payload.action === 'skillHint' || payload.action === 'skillStar') {
+    return {
+      ok: true, local: true, registered: true, roots: [], managed: [], notice: '',
+      items: [], chosen: payload.identity ? [payload.identity] : [], hint: '',
+    }
+  }
   return { ok: false, error: 'unknown action' }
 }
 
@@ -355,12 +400,21 @@ const definition = captured.factory((id) => {
   throw new Error('unexpected require: ' + id)
 })
 const registered = []
+const rightTabs = []
+const fakeSlots = {
+  inject: (name, cb) => { cb() },
+  register: (def, comp) => { registered.push({ def, comp }); return () => {} },
+}
 definition.apply({
-  slots: {
-    inject: (name, cb) => { cb() },
-    register: (def, comp) => { registered.push({ def, comp }); return () => {} },
+  slots: fakeSlots,
+  inject(deps, cb) {
+    cb({
+      sidebarRightTabs: { register: (def) => { rightTabs.push(def); return () => {} } },
+      slots: fakeSlots,
+    })
   },
 })
+check('client: registers the right-sidebar 技能推荐 tab', rightTabs.some((t) => t.id === 'user-memory-skills') && registered.some((r) => r.def.name === 'sidebar.right.pane.tab' && r.def.key === 'user-memory-skills'))
 const panelEntry = registered.find((r) => r.def.key === 'user-memory')
 const sidebarEntry = registered.find((r) => r.def.name === 'sidebar.panellist')
 check('client: registers both the main panel and the sidebar entry', Boolean(panelEntry) && Boolean(sidebarEntry))
@@ -1338,6 +1392,73 @@ check(
   buttonByText('工作流') === undefined && buttonByText('短期目标') === undefined,
   [...container.querySelectorAll('button')].map((b) => b.textContent.trim()).slice(0, 12).join(' / '),
 )
+
+// Right-sidebar 技能推荐 tab: direct port of dsh-skill-pin's 技能提示 panel.
+const pinEntry = registered.find((r) => r.def.name === 'sidebar.right.pane.tab' && r.def.key === 'user-memory-skills')
+const sideBox = document.createElement('div')
+document.body.appendChild(sideBox)
+const sideRoot = createRoot(sideBox)
+await flush(() => { sideRoot.render(React.createElement(pinEntry.comp, { sessionId: 'sess-1' })) })
+await flush()
+await flush()
+check(
+  'sidebar skill tab: ported 技能提示 header with the hint disclaimer',
+  (sideBox.querySelector('.umem-spin-title') || {}).textContent === '技能提示' &&
+    ((sideBox.querySelector('.umem-spin-sub') || {}).textContent || '').includes('这是提示，不是命令'),
+  (sideBox.textContent || '').slice(0, 140),
+)
+check(
+  'sidebar skill tab: carries its own stylesheet (renders without the main panel)',
+  ((sideBox.querySelector('style') || {}).textContent || '').includes('.umem-spin-root'),
+)
+check(
+  'sidebar skill tab: rows show SKILL.md labels + monospace name',
+  (sideBox.querySelector('.umem-spin-tag') || {}).textContent === '硬件' &&
+    (sideBox.querySelector('.umem-spin-name') || {}).textContent === 'alpha',
+  [...sideBox.querySelectorAll('.umem-spin-tag')].map((n) => n.textContent).join(' / '),
+)
+const markBtn = [...sideBox.querySelectorAll('button')].find((b) => b.textContent.trim() === '标记')
+check('sidebar skill tab: a 标记 button is offered next to the row', Boolean(markBtn))
+await flush(() => { markBtn.click() })
+check(
+  'sidebar skill tab: 标记 asks the host to pin the skill',
+  sent.some((p) => p.action === 'skillPinSet' && p.skill === 'alpha' && p.on === true),
+  JSON.stringify(sent.filter((p) => p.action === 'skillPinSet')),
+)
+check(
+  'sidebar skill tab: pinned state comes back from the route',
+  (sideBox.querySelector('.umem-spin-item') || {}).getAttribute('data-on') === '1' &&
+    [...sideBox.querySelectorAll('button')].some((b) => b.textContent.trim() === '已标记') &&
+    ((sideBox.querySelector('.umem-spin-msg') || {}).textContent || '').includes('已标记「alpha」'),
+  (sideBox.querySelector('.umem-spin-msg') || {}).textContent || 'MISSING',
+)
+const editBtn = [...sideBox.querySelectorAll('button')].find((b) => (b.getAttribute('title') || '') === '编辑标签')
+check('sidebar skill tab: ✎ 编辑标签 button is offered', Boolean(editBtn))
+await flush(() => { editBtn.click() })
+const labelInput = sideBox.querySelector('.umem-spin-input')
+check(
+  'sidebar skill tab: label editor opens prefilled with the current labels',
+  Boolean(labelInput) && labelInput.value === '硬件, 555',
+  labelInput ? labelInput.value : 'MISSING',
+)
+await textType(labelInput, '嵌入式，调试')
+const saveBtn = [...sideBox.querySelectorAll('button')].find((b) => b.textContent.trim() === '保存')
+await flush(() => { saveBtn.click() })
+await flush()
+await flush()
+check(
+  'sidebar skill tab: 保存 writes labels back via skillPinSetLabels',
+  sent.some((p) => p.action === 'skillPinSetLabels' && p.skill === 'alpha' &&
+    Array.isArray(p.labels) && p.labels.join('|') === '嵌入式|调试'),
+  JSON.stringify(sent.filter((p) => p.action === 'skillPinSetLabels')),
+)
+check(
+  'sidebar skill tab: the saved labels are re-read from the route',
+  [...sideBox.querySelectorAll('.umem-spin-tag')].map((n) => n.textContent).join('|') === '嵌入式|调试',
+  (sideBox.textContent || '').slice(0, 160),
+)
+await flush(() => { sideRoot.unmount() })
+sideBox.remove()
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`)
 process.exit(failures === 0 ? 0 : 1)

@@ -13,13 +13,9 @@
  *
  * Writing
  * -------
- * It writes in exactly two situations, both started by the user:
- *   1. the save action of the graphical panel, which this file serves over the
- *      single route below; and
- *   2. the ordinary file tools, when the user asks the agent to change a memory.
- * Beyond creating missing templates once (never overwriting), it never captures
- * a conversation, never summarises, never writes back on its own, and never
- * sends memory anywhere.
+ * A fresh installation queues proposals for review. With explicit auto-approval,
+ * memory_suggest appends a checked entry before it returns. Panel saves are
+ * independent. No background conversation capture or remote synchronization.
  *
  * 临时记忆 (temporary memory) — a second, separable layer
  * ------------------------------------------------------
@@ -40,6 +36,7 @@
  * the two blocks are registered on each agent's own systemPrompt (order -485 and
  * -480), not on the plugin's global section.
  */
+import {createDevices,createSkills,createSkillPin,safeRead,atomic,digest,serial} from './context.js'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
@@ -930,12 +927,13 @@ async function scaffold(dir) {
   await mkdir(dir, { recursive: true })
   for (const [file, content] of Object.entries(TEMPLATES)) {
     const target = join(dir, file)
-    const existing = await readFile(target, 'utf8').then(
-      () => true,
-      () => false,
-    )
-    if (existing) continue
-    await writeFile(target, content, 'utf8')
+    // Exclusive creation protects existing data even if a read fails or
+    // another profile/process creates the file between checks.
+    try {
+      await writeFile(target, content, { encoding: 'utf8', flag: 'wx' })
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+    }
   }
 }
 
@@ -1068,7 +1066,14 @@ export async function apply(ctx, config = {}) {
   const switchPath = join(home, SWITCH_FILE)
   let switchState = null
   let autoCapture = configAutoCapture
-  let refreshing = false
+  const transact=serial()
+  const agentFor=sid=>{
+    if(!sid)return undefined
+    return [...(ctx.agents?.list?.()??[])].find(a=>sessionIdOf(a)===sid&&!a.parent&&!a.parentId)
+  }
+  const devices=await createDevices(dir,home,agentFor)
+  const skills=await createSkills(ctx,home,agentFor,devices)
+  const pinSkills=createSkillPin(home,{roots:Array.isArray(config.skillPinRoots)?config.skillPinRoots:undefined},ctx.logger)
 
   const readSwitch = async () => {
     const raw = await readFile(switchPath, 'utf8').catch(() => '')
@@ -1090,6 +1095,7 @@ export async function apply(ctx, config = {}) {
   // contact with a model that can call tools.
   const suggestPath = join(home, SUGGEST_FILE)
   let store = { nextId: 1, items: [] }
+  let unreadableStore=false
 
   const loadStore = async () => {
     try {
@@ -1102,17 +1108,18 @@ export async function apply(ctx, config = {}) {
               : parsed.items.length + 1,
           items: parsed.items.filter((item) => item !== null && typeof item === 'object'),
         }
-      }
-    } catch {
-      /* first run, or an unreadable file: start empty rather than fail */
+      } else unreadableStore=true
+    } catch (error) {
+      unreadableStore=error?.code!=='ENOENT'
     }
   }
 
   /** Drop `undefined` values so `JSON.stringify` can never return `undefined`. */
   const jsonSafe = (value) => JSON.parse(JSON.stringify(value ?? null, (_key, item) => (item === undefined ? undefined : item)))
 
-  const saveStore = async () => {
+  const saveStore = async (strict=false) => {
     try {
+      if(unreadableStore)throw Error('待确认记录无法读取，已保护原文件')
       await mkdir(home, { recursive: true })
       // `JSON.stringify` answers `undefined` for a value whose own properties —
       // or an item inside `items` — hold `undefined` (an optional tool argument
@@ -1120,8 +1127,9 @@ export async function apply(ctx, config = {}) {
       // That used to make the whole proposal disappear with only a warn log:
       // the tool still returned "已放进待确认区", but nothing was ever written.
       // Serializing a value that is guaranteed JSON-clean keeps the write honest.
-      await writeFile(suggestPath, JSON.stringify(jsonSafe(store), null, 2), 'utf8')
+      await atomic(suggestPath, JSON.stringify(jsonSafe(store), null, 2))
     } catch (error) {
+      if(strict)throw error
       ctx.logger?.warn?.(`user-memory: 待确认区写入失败 ${suggestPath}: ${String(error)}`)
     }
   }
@@ -1414,6 +1422,7 @@ export async function apply(ctx, config = {}) {
         item.status === 'done' ? { ...item, status: 'done' } : { ...item, status: 'open' },
       ),
       defaultWorkflow: modes.defaultWorkflow,
+      defaultWorkflowName: findMode('workflow',modes.defaultWorkflow)?.name||'',
       sessionId,
       // `auto` is not a missing pick: the section switches to a menu, and the
       // model reads one workflow only when the task actually matches it.
@@ -1458,12 +1467,63 @@ export async function apply(ctx, config = {}) {
     return schema
   }
 
+  // Approval is local to this DSH_HOME. No installation defaults to automatic writes.
+  const approvalFile=join(home,'user-memory-approval.json')
+  let automatic=false
+  try { automatic=JSON.parse(await safeRead(approvalFile,'{}')).mode==='auto' } catch {}
+  const pathFor=async(file,id)=>file===HOST_ENV_FILE ? devices.pathFor(id):join(dir,file)
+  const writeProposal=async(item,agent)=>{
+    const file=item.file
+    const device=file===HOST_ENV_FILE?item.targetDevice:''
+    if(file===HOST_ENV_FILE&&!device) return '未匹配设备，请人工核查'
+    const path=await pathFor(file,device)
+    const before=await safeRead(path)
+    const line=item.text.replace(/^\s*[-*+]\s+/,'').replace(/\s*\r?\n\s*/g,' ').trim()
+    if(!line||line.includes('<!--')||line.includes('\0')) return '内容需要人工核查'
+    if(flattenDoc(parseDoc(before)).some(e=>e.text.replace(/^\s*[-*+]\s+/,'').trim()===line))return '已有相同内容，请核查'
+    const eol=before.includes('\r\n')?'\r\n':'\n'
+    const heading=before.search(/^##[ \t]+/m)
+    const pos=heading<0?before.length:heading
+    const prefix=before.slice(0,pos)
+    const block=(prefix&&!prefix.endsWith('\n')?eol:'')+'- '+line+eol+(heading<0?'':eol)
+    const after=prefix+block+before.slice(pos)
+    if(Buffer.byteLength(after)>MAX_CONTENT_BYTES)return '文件已达到上限'
+    if(!flattenDoc(parseDoc(after)).some(e=>e.text.trim()==='- '+line))return '格式无法安全追加'
+    // The pending receipt is durable before writeProposal is invoked.
+    if(await safeRead(path)!==before)return '内容已变化，请核查'
+    await atomic(path,after)
+    if(await safeRead(path)!==after)throw Error('写入后文件变化，请核查原文')
+    item.autoWrite={device,pos,length:block.length,after:digest(after),before:digest(before)}
+    item.status='done';item.doneAt=new Date().toISOString();item.note='默认通过 · 已直接写入'
+    try {
+      await saveStore(true)
+    } catch(error) {
+      if(await safeRead(path)===after)await atomic(path,before)
+      delete item.autoWrite;delete item.doneAt;item.status='pending';throw error
+    }
+    await reload()
+    return ''
+  }
+  const undoProposal=async id=>{
+    const item=store.items.find(i=>i.id===id)
+    if(!item?.autoWrite||item.revertedAt||!EDITABLE_FILES.includes(item.file))throw Error('没有可撤回的写入')
+    const rec=item.autoWrite
+    const path=await pathFor(item.file,rec.device)
+    const raw=await safeRead(path)
+    if(digest(raw)!==rec.after)throw Error('原文后来有改动，请在对应分类手动核对，未覆盖后续修改')
+    const restored=raw.slice(0,rec.pos)+raw.slice(rec.pos+rec.length)
+    if(digest(restored)!==rec.before)throw Error('原始内容校验不一致，已停止撤回')
+    await atomic(path,restored)
+    item.revertedAt=new Date().toISOString();item.note='已撤回自动写入'
+    await saveStore(true)
+    await refresh()
+  }
+
+
   const suggestTool = {
     name: 'memory_suggest',
     description:
-      '把一条「记忆」的修改建议放进待确认区，等用户在右侧面板点「采纳」。这个工具不写任何文件：' +
-      '用户采纳后你会在下一轮收到通知，那时才由你总结并写入。用户说了「记住」、或你发现值得长期保留的' +
-      '偏好与规矩时用它提议，一次一条。',
+      '按用户当前审批设置提交一条完整记忆。人工核查时等待采纳与后续通知。默认通过时工具会直接追加，返回 written 后不要重复写入。只提交用户允许长期保留的内容，不能用来覆盖或删除已有条目。',
     parameters: toolSchema({
       file: {
         type: 'string',
@@ -1494,16 +1554,18 @@ export async function apply(ctx, config = {}) {
         {
           type: 'text',
           text:
+            value.status==='written' ? `建议 #${value.id} 已通过并写入 ${value.file}，无需再次写入。` :
             `建议 #${value.id} 已放进待确认区（目标 ${value.file}），当前待确认 ${value.pending} 条。` +
             '它不会自动写入：用户点「采纳」后你才会在下一轮收到通知。现在继续手里的活，不要自己去改这个文件。',
         },
       ],
     },
-    execute: async (args, exec) => {
+    execute: async (args, exec) => transact(async()=>{
       const file = typeof args?.file === 'string' ? args.file : ''
       const text = typeof args?.text === 'string' ? args.text.trim() : ''
       if (!EDITABLE_FILES.includes(file)) throw new Error(`不允许的记忆文件：${file || '(空)'}`)
       if (text === '') throw new Error('建议内容不能为空')
+      if(unreadableStore)throw Error('待确认记录异常，未写入')
       const id = String(store.nextId++)
       store.items.push({
         id,
@@ -1516,11 +1578,22 @@ export async function apply(ctx, config = {}) {
         // that session's next user turn; without the field it would follow whoever
         // happened to speak next, including an unrelated chat.
         originSession: sessionIdOf(exec?.agent),
+        ...(file===HOST_ENV_FILE?{targetDevice:devices.selected(sessionIdOf(exec?.agent),exec?.agent).id}:{}),
       })
       prune()
-      await saveStore()
+      await saveStore(true)
+      if(automatic) {
+        const item=store.items.find(i=>i.id===id)
+        try{
+          const warning=text.length>MAX_SUGGEST_CHARS?'提议超过长度上限，请核查':await writeProposal(item,exec?.agent)
+          if(!warning)return {id,file,status:'written',pending:pendingCount()}
+          item.note=warning
+        }catch{if(item.autoWrite){item.note='已写入，缓存刷新失败，请重开面板核查';await saveStore(true);return {id,file,status:'written',pending:pendingCount()}}
+          item.note='自动写入未完成，请核查原文'}
+        await saveStore(true)
+      }
       return { id, file, status: 'pending', pending: pendingCount() }
-    },
+    }),
   }
 
   const doneTool = {
@@ -1543,16 +1616,17 @@ export async function apply(ctx, config = {}) {
       },
       render: (args, value) => [{ type: 'text', text: `建议 #${value.id} 已标记为 ${value.status}。` }],
     },
-    execute: async (args) => {
+    execute: async (args) => transact(async()=>{
       const id = typeof args?.id === 'string' ? args.id : String(args?.id ?? '')
       const item = store.items.find((entry) => entry.id === id)
+      if (item?.autoWrite) return {id,status:'done'}
       if (item === undefined) throw new Error(`找不到建议 #${id}`)
       item.status = 'done'
       item.note = typeof args?.note === 'string' ? args.note.trim().slice(0, 1000) : ''
       item.doneAt = new Date().toISOString()
       await saveStore()
       return { id, status: item.status }
-    },
+    }),
   }
 
   // ---- 临时记忆：模型侧的两个工具 ----------------------------------------------
@@ -1854,10 +1928,12 @@ export async function apply(ctx, config = {}) {
       },
       render: (args, value) => [{ type: 'text', text: value.text }],
     },
-    execute: async (args) => {
+    execute: async (args,exec) => {
       const file = typeof args?.file === 'string' ? args.file : ''
       if (!EDITABLE_FILES.includes(file)) throw new Error(`不允许的记忆文件：${file || '(空)'}`)
-      const raw = await readFile(join(dir, file), 'utf8').catch(() => '')
+      const device=devices.selected(sessionIdOf(exec?.agent),exec?.agent)
+      if(file===HOST_ENV_FILE&&!device.id) return {file,text:'当前会话没有可读取的设备档案。',truncated:false}
+      const raw = await safeRead(await pathFor(file,device.id))
       if (raw === '') return { file, text: `（${file} 现在不存在或为空）`, truncated: false }
       let body = raw
       const wanted = typeof args?.section === 'string' ? args.section.replace(/^#{1,6}\s*/, '').trim() : ''
@@ -2035,14 +2111,22 @@ export async function apply(ctx, config = {}) {
   // the user had already closed was handed to whatever session spoke next — the
   // model then "wrote the memory" in a chat that had never seen the suggestion.
   ctx.on('agent/pre-step', async (payload, next) => {
-    const decision = await next()
+    let decision = await next()
     if (decision?.kind === 'reject') return decision
+    return transact(async()=>{
+    decision=pinSkills.consume(payload,decision)
+    decision=await skills.consume(payload,decision)
     if (store.items.length === 0) return decision
     const messages = Array.isArray(payload?.messages) ? payload.messages : []
     if (!messages.some((message) => message?.source?.kind === 'user')) return decision
     const sessionId = sessionIdOf(payload?.agent)
     const now = Date.now()
     const claimable = (item) => {
+      if(item.file===HOST_ENV_FILE && item.status==='accepted'){
+        // An old host-env proposal predates profiles and therefore belongs to local.
+        const target=item.targetDevice??'local'
+        if(!target || target!==devices.selected(sessionId,payload.agent).id || (item.originSession && item.originSession!==sessionId))return false
+      }
       // Items stored before `originSession` existed carry '' and stay global.
       if (item.originSession === undefined || item.originSession === '') return true
       if (sessionId === '' || item.originSession === sessionId) return true
@@ -2067,46 +2151,29 @@ export async function apply(ctx, config = {}) {
     for (const item of declined) item.declinedDeliveredAt = stamp
     await saveStore()
     const extra = []
-    if (accepted.length > 0) extra.push(userMessage(acceptedText(accepted)))
+    if (accepted.length > 0) extra.push(userMessage(acceptedText(accepted.map(i=>
+      i.file===HOST_ENV_FILE&&i.targetDevice&&i.targetDevice!=='local'?{...i,file:'devices/'+i.targetDevice+'.md'}:i))))
     if (declined.length > 0) extra.push(userMessage(declinedText(declined)))
-    return { kind: 'enter', messages: [...decision.messages, ...extra] }
-  })
+    return { ...decision, messages: [...decision.messages, ...extra] }
+    })
+  },true)
 
   // The section provider must be synchronous, so the files are read here and
   // the last good result is served; an unchanged result leaves the prompt
   // byte-identical, which keeps prompt caching intact.
-  let text = ''
-  // The temp working set is its own section with its own budget, so it needs its
-  // own published string; both are refreshed together by `reload`.
-  let tempText = ''
-  // The index of non-resident files. Small and stable by design: it is a menu,
-  // not content, and it must not churn between turns or the prompt cache misses.
-  let indexText = ''
-  // What the last `render()` did to each section; the save reply reads it, so a
-  // truncated or dropped section is never described as "injected".
-  let lastReport
-  // Parsed form of each file as of the last reload: the panel edits entries, and
-  // re-parsing client-side would be a second implementation of the same grammar.
-  let lastDocs = new Map()
-
-  // Reads the files and republishes `text`. Never called concurrently with
-  // itself: `refresh` guards it, and the switch action awaits it directly.
-  const reload = async () => {
-    switchState = await readSwitch()
-    autoCapture = switchState === null ? configAutoCapture : switchState
+  let tempText='', banks=new Map()
+  const build=docs=>{
     const parts = []
     const indexed = []
-    lastDocs = new Map()
     for (const spec of SECTIONS) {
-      const raw = await readFile(join(dir, spec.file), 'utf8').catch(() => '')
-      const doc = parseDoc(raw)
-      lastDocs.set(spec.file, doc)
+      const doc=docs.get(spec.file)
+      if(!doc)continue
       const tier = tierOf(spec.file)
       if (tier !== 'always') {
         // Not resident: the section still shows up, but only as a line in the
         // index. Its entries are deliberately absent from the render report —
         // the panel must not claim a non-resident entry was injected.
-        const entries = flattenDoc(doc)
+        const entries = spec.factsOnly ? hostFacts(doc) : flattenDoc(doc)
         if (entries.length > 0) indexed.push({ spec, tier, count: entries.length, sample: entries[0].text })
         continue
       }
@@ -2134,32 +2201,35 @@ export async function apply(ctx, config = {}) {
       }
       if (blocks.some((block) => block.kind === 'entry')) parts.push({ file: spec.file, title: spec.title, blocks })
     }
-    lastReport = render(parts, maxChars, dir)
-    indexText = indexSection(indexed)
-    text = lastReport.text + (autoCapture ? AUTO_CAPTURE_NOTICE : '')
-    // The temp store lives in this process, exactly like the suggestion store:
-    // it is not re-read from disk on every poll. A hand edit of the JSON lands at
-    // the next restart, which is the same rule the waiting area already follows
-    // (and why the panel, not the editor, is the supported way to change it).
-    tempText = tempEnabled ? renderTemp(tempStore.items, tempMaxChars, tempPath) : ''
-  }
 
-  const refresh = async () => {
-    // Single-flight: the panel's own actions also call this, and a poll may
-    // already be running. Overlapping runs could publish an older file's text
-    // (a real ordering hazard, not a theoretical one, since both legs await
-    // reads). A skipped round is fine — the next poll is 3 s away.
-    if (refreshing) return
-    refreshing = true
-    try {
-      await reload()
-    } catch (error) {
-      ctx.logger?.warn?.(`user-memory: read failed, keeping previous text: ${String(error)}`)
-    } finally {
-      refreshing = false
+    const report=render(parts,maxChars,dir)
+    const reminder=automatic?'\n\n## 记忆采集提醒\n用户已开启默认通过。仅在获得授权后使用 memory_suggest，工具会直接追加。':AUTO_CAPTURE_NOTICE
+    return {docs,report,text:report.text+(autoCapture?reminder:''),index:indexSection(indexed)}
+  }
+  const bank=id=>banks.get(id)??banks.get('')??build(new Map())
+  const assembly=context=>{
+    const agent=context?.agent??context?.scope
+    return bank(devices.selected(sessionIdOf(agent),agent).id)
+  }
+  const serialReload=serial()
+  const reload=()=>serialReload(async()=>{
+    switchState=await readSwitch()
+    autoCapture=switchState===null?configAutoCapture:switchState
+    const shared=new Map()
+    for(const spec of SECTIONS)if(spec.file!==HOST_ENV_FILE)
+      shared.set(spec.file,parseDoc(await readFile(join(dir,spec.file),'utf8').catch(()=>'')))
+    const next=new Map([['',build(shared)]])
+    for(const id of devices.ids()){
+      try{
+        const docs=new Map(shared)
+        docs.set(HOST_ENV_FILE,parseDoc(await safeRead(await devices.pathFor(id))))
+        next.set(id,build(docs))
+      }catch{ /* Do not serve a previous device if a file disappears. */ }
     }
-  }
-
+    banks=next
+    tempText=tempEnabled?renderTemp(tempStore.items,tempMaxChars,tempPath):''
+  })
+  const refresh=async()=>{try{await reload()}catch{ctx.logger?.warn?.('user-memory: reload failed')}}
   await refresh()
 
   ctx.effect(() => {
@@ -2174,7 +2244,7 @@ export async function apply(ctx, config = {}) {
     ctx.systemPrompt.section({
       name: SECTION_NAME,
       order: SECTION_ORDER,
-      text: () => text,
+      text: context => assembly(context).text,
     }),
   )
 
@@ -2185,7 +2255,7 @@ export async function apply(ctx, config = {}) {
       name: INDEX_SECTION_NAME,
       order: INDEX_SECTION_ORDER,
       interpolate: false,
-      text: () => indexText,
+      text: context => assembly(context).index,
     }),
   )
 
@@ -2265,6 +2335,7 @@ export async function apply(ctx, config = {}) {
   })
   ctx.on('agent/disposed', ({ agent }) => {
     dropModes(agent)
+    if(!agent.parent&&!agent.parentId)skills.forget(sessionIdOf(agent))
   })
   ctx.effect(() => () => {
     for (const fiber of modeFibers.values()) {
@@ -2279,15 +2350,44 @@ export async function apply(ctx, config = {}) {
 
   // The graphical panel's only backend. Both actions are read/write of files
   // this plugin already owns; the file name is checked against a fixed list.
-  const handle = async (request) => {
+  const processRequest = async (request) => {
     const payload = await readPayload(request)
     const action = typeof payload?.action === 'string' ? payload.action : ''
 
+    const sid=typeof payload?.sessionId==='string'?payload.sessionId:''
+    if(['deviceLoad','deviceCreate','deviceRename','deviceRestore','deviceArchive','deviceDefault','sessionDevice'].includes(action)){
+      if(action==='deviceLoad')return Response.json(devices.describe(sid))
+      const result=await devices.mutate(payload,sid)
+      await refresh()
+      return Response.json(result)
+    }
+    if(['skills','skillCatalog','skillHint','skillStar','skillRootAdd','skillRootRemove','skillToggle','skillOpen','skillSave'].includes(action)){
+      try{return Response.json(await skills.route(payload,sid))}
+      catch(e){return Response.json({ok:false,error:'读取技能列表失败：'+(e.code?'路径不可用或无权限':e.message)},{status:400})}
+    }
+    if(['skillPinList','skillPinSet','skillPinSetLabels'].includes(action)){
+      const result=await pinSkills.route(payload)
+      return Response.json(result.body,{status:result.status})
+    }
+    if(action==='setApproval'){
+      if(!['auto','manual'].includes(payload.mode))throw Error('审批模式无效')
+      await atomic(approvalFile,JSON.stringify({mode:payload.mode}))
+      automatic=payload.mode==='auto'
+      await refresh()
+      return Response.json({ok:true,approval:payload.mode})
+    }
+    if(action==='undoAuto'){
+      await undoProposal(payload.id)
+      return Response.json({ok:true})
+    }
+    const device=devices.selected(sid)
+    const current=()=>bank(device.id)
+    const editing=typeof payload.editDevice==='string'&&payload.editDevice&&['load','saveDoc'].includes(action)?payload.editDevice:device.id
     if (action === 'load') {
       const files = []
       for (const file of EDITABLE_FILES) {
-        const content = await readFile(join(dir, file), 'utf8').catch(() => '')
-        const doc = lastDocs.get(file) ?? parseDoc(content)
+        const content=file===HOST_ENV_FILE&&!editing?'':await safeRead(await pathFor(file,editing))
+        const doc=parseDoc(content)
         files.push({ file, content, doc, entries: entryCountFor(file, doc), tier: tierOf(file) })
       }
       return Response.json({
@@ -2295,7 +2395,8 @@ export async function apply(ctx, config = {}) {
         dir,
         files,
         tiers,
-        injection: panelReport(lastReport),
+        editing,device:devices.describe(sid),approval:automatic?'auto':'manual',
+        injection: panelReport(current().report),
         suggestFile: suggestPath,
         // `source` tells the panel WHY the switch reads the way it does, so a
         // profile that turned it on in the config is not displayed as "off".
@@ -2309,27 +2410,6 @@ export async function apply(ctx, config = {}) {
     // 记忆海的第五类点：把宿主当前可见的技能目录一并给面板。只读，不改任何
     // 文件，也不进上下文；宿主没有这个服务（或被裁掉的构建）时如实报错，
     // 面板照常画其余几类。
-    if (action === 'skills') {
-      const skills = ctx.get('skills')
-      if (skills === undefined || typeof skills.list !== 'function') {
-        return Response.json({ ok: false, error: '宿主没有 skills 服务' }, { status: 500 })
-      }
-      try {
-        const list = await skills.list({})
-        const items = (Array.isArray(list) ? list : []).map((item) => ({
-          name: String(item?.name ?? ''),
-          description: String(item?.description ?? ''),
-          whenToUse: typeof item?.whenToUse === 'string' ? item.whenToUse : '',
-          provider: String(item?.provider ?? ''),
-          modelInvocable: item?.invocation?.modelInvocable === true,
-          userInvocable: item?.invocation?.userInvocable === true,
-        }))
-        return Response.json({ ok: true, items })
-      } catch (error) {
-        return Response.json({ ok: false, error: `读取技能列表失败：${String(error)}` }, { status: 500 })
-      }
-    }
-
     // The exact text the model will read, byte for byte: this returns the same
     // string the system prompt is serving right now, not a reconstruction of it.
     // The panel shows it verbatim, so "why didn't it follow the rule" has a
@@ -2337,13 +2417,16 @@ export async function apply(ctx, config = {}) {
     if (action === 'preview') {
       return Response.json({
         ok: true,
-        text,
-        index: indexText,
+        text:current().text,
+        index:current().index,
+        device:devices.describe(sid),tier:tierOf(HOST_ENV_FILE),report:panelReport(current().report),
+        workflow:autoWorkflowText(sid)||renderMode('当前工作流',workflowFor(sid)),
+        goal:renderGoal(goalFor(sid)),
         temp: tempEnabled ? tempText : '',
         budget: maxChars,
         tempBudget: tempMaxChars,
         autoCapture,
-        dropped: lastReport === undefined ? 0 : lastReport.dropped,
+        dropped: current().report.dropped,
         at: Date.now(),
       })
     }
@@ -2359,13 +2442,13 @@ export async function apply(ctx, config = {}) {
       else tiers[file] = tier
       await saveTiers()
       await refresh()
-      return Response.json({ ok: true, file, tier, tiers, injection: panelReport(lastReport) })
+      return Response.json({ ok: true, file, tier, tiers, injection: panelReport(current().report) })
     }
 
     // Read the waiting area. The agent can only ever add to it; only the panel
     // can decide.
     if (action === 'suggestions') {
-      return Response.json({ ok: true, items: store.items, pending: pendingCount() })
+      return Response.json({ ok: true, items: store.items, pending: pendingCount(),approval:automatic?'auto':'manual' })
     }
 
     // The auto-capture switch. It writes exactly one word to one file this
@@ -2410,6 +2493,9 @@ export async function apply(ctx, config = {}) {
         return Response.json({ ok: false, error: '找不到这条建议' }, { status: 404 })
       }
 
+      if(item.autoWrite)return Response.json({ok:false,error:'自动写入记录仅可用撤回操作'},{status:409})
+      if(choice==='accept'&&item.file===HOST_ENV_FILE&&!devices.ids().includes(item.targetDevice??'local'))
+        return Response.json({ok:false,error:'原提议没有可用设备。请在本机环境中选择档案并手动保存。'},{status:409})
       // 撤销：只对「已决定、但还没交到下一轮」那一小段窗口有效 —— 这正是误点
       // 与反悔的窗口。判定只依据当前 status，所以重复点击、以及和 pre-step
       // 送达撞车（先送达、后撤销）都不会把状态写坏：撞车时这里如实拒绝。
@@ -2810,13 +2896,25 @@ export async function apply(ctx, config = {}) {
       }
       const doc = normalizeDoc(payload?.doc)
       if (doc === undefined) return Response.json({ ok: false, error: '内容格式不对' }, { status: 400 })
-      const content = composeDoc(doc)
+      let content = composeDoc(doc)
       if (Buffer.byteLength(content, 'utf8') > MAX_CONTENT_BYTES) {
         return Response.json({ ok: false, error: '内容过大，已拒绝保存' }, { status: 413 })
       }
       try {
         await mkdir(dir, { recursive: true })
-        await writeFile(join(dir, file), content, 'utf8')
+        if(file===HOST_ENV_FILE&&(!editing||payload.deviceId!==undefined&&payload.deviceId!==editing||payload.deviceId===undefined&&editing!=='local'||payload.editDevice&&typeof payload.expected!=='string'))
+          return Response.json({ok:false,error:'设备已切换，请刷新后核对。'},{status:409})
+        const path=await pathFor(file,editing)
+        const prior=await safeRead(path,null)
+        if(typeof payload.expected==='string'&&(prior??'')!==payload.expected)
+          return Response.json({ok:false,error:'原文已变化，请保留草稿并刷新核对。'},{status:409})
+        // Markdown parsing normalizes line endings. Preserve the original bytes on a no-op.
+        if(prior!==null&&composeDoc(normalizeDoc(parseDoc(prior)))===content)content=prior
+        else {
+          if(prior?.includes('\r\n')&&!/(^|[^\r])\n/.test(prior))content=content.replace(/\r?\n/g,'\r\n')
+          if(Buffer.byteLength(content)>MAX_CONTENT_BYTES)throw Error('文件过大')
+          await atomic(path,content)
+        }
       } catch (error) {
         ctx.logger?.warn?.(`user-memory: save failed for ${file}: ${String(error)}`)
         return Response.json({ ok: false, error: '写入失败，请查看日志' }, { status: 500 })
@@ -2826,10 +2924,10 @@ export async function apply(ctx, config = {}) {
         ok: true,
         file,
         content,
-        doc: lastDocs.get(file) ?? parseDoc(content),
+        doc: parseDoc(content),
         entries: entryCountFor(file, parseDoc(content)),
-        injection: describeInjection(file, content, lastReport),
-        report: panelReport(lastReport),
+        injection: describeInjection(file, content, current().report),
+        report: panelReport(current().report),
       })
     }
 
@@ -2847,7 +2945,12 @@ export async function apply(ctx, config = {}) {
       }
       try {
         await mkdir(dir, { recursive: true })
-        await writeFile(join(dir, file), content, 'utf8')
+        if(file===HOST_ENV_FILE&&(!device.id||payload.deviceId!==undefined&&payload.deviceId!==device.id||payload.deviceId===undefined&&device.id!=='local'))
+          return Response.json({ok:false,error:'设备已切换，请刷新后核对。'},{status:409})
+        const path=await pathFor(file,device.id)
+        if(typeof payload.expected==='string'&&await safeRead(path)!==payload.expected)
+          return Response.json({ok:false,error:'原文已变化，请保留草稿并刷新核对。'},{status:409})
+        await atomic(path,content)
       } catch (error) {
         ctx.logger?.warn?.(`user-memory: save failed for ${file}: ${String(error)}`)
         return Response.json({ ok: false, error: '写入失败，请查看日志' }, { status: 500 })
@@ -2855,12 +2958,16 @@ export async function apply(ctx, config = {}) {
       // Make the change visible to the very next model step instead of waiting
       // out the poll interval.
       await refresh()
-      return Response.json({ ok: true, file, injection: describeInjection(file, content, lastReport) })
+      return Response.json({ ok: true, file, injection: describeInjection(file, content, current().report) })
     }
 
     return Response.json({ ok: false, error: '未知操作' }, { status: 400 })
   }
 
+  const handle=request=>transact(async()=>{
+    try{return await processRequest(request)}
+    catch(e){return Response.json({ok:false,error:e.code?'文件不可用或没有权限':String(e.message||'操作失败')},{status:400})}
+  })
   ctx.inject(['connection'], (scope) => {
     const connection = scope.get('connection')
     const register =

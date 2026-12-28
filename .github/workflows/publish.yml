@@ -48,10 +48,12 @@ jobs:
         run: |
           node --check index.js
           node --check client.js
+          node --check context.js
           node test/selftest.mjs
           node test/suggest-test.mjs
           node test/temp-test.mjs
           node test/modes-test.mjs
+          node test/context-test.mjs
           node test/panel-test.mjs
 
       - name: Publish

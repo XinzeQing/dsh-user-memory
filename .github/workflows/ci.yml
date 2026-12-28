@@ -83,6 +83,7 @@ jobs:
         run: |
           node --check index.js
           node --check client.js
+          node --check context.js
 
       # Host side: real HTTP route + real injection into a temp memory dir.
       - name: Self-test - injection and HTTP route
@@ -97,6 +98,11 @@ jobs:
       # temp tools, the five temp routes and the archive/done lifecycle.
       - name: Self-test - temporary memory
         run: node test/temp-test.mjs
+
+      - name: Self-test - modes and context
+        run: |
+          node test/modes-test.mjs
+          node test/context-test.mjs
 
       # Browser side: renders the real panel (jsdom + React). Those two are
       # intentionally not dependencies of this plugin, so the test skips here
